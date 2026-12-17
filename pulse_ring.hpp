@@ -6,7 +6,9 @@
 // ・区切った各区画を、その軸がリングとして使う。
 //     head : ISR が実行中の箱。終わったら進める（ISR だけが書く）
 //     tail : 次に作る箱。作ったら進める（補充側だけが書く）
-// ・列（PulseParams の配列）は SYSTEM_RAM に置く。補充側がそこから
+// ・掃き出しオブジェクトは PulseGen の派生クラス。大きさはまちまちでよいが、
+//   箱（PULSE_BOX_SIZE）に入らないものはビルドエラーになる。
+// ・列（PulseStep の配列）は SYSTEM_RAM に置く。補充側がそこから
 //   1個ずつ箱の中に placement new する。
 // ・動作の変更は post()。immediate=false なら今の列の後ろにつなぐ、
 //   true なら先読み済みの箱を捨てて、次の周期で新しい列に飛び移る。
@@ -45,49 +47,71 @@ inline int32_t approach(int32_t v, int32_t target, int32_t step) noexcept {
     return v;
 }
 
-// 列の1個分のパラメータ（SYSTEM_RAM に置く。小さい）。
-struct PulseParams {
-    int32_t  target_vel;   // この区間で目指す速度
-    int32_t  accel;        // 1周期あたりの速度変化の上限
-    uint32_t cycles;       // この区間の長さ（周期数）
-};
-
-// パルス掃き出しオブジェクト（サンプル用の簡単なもの。実機では約500B）。
-// 前の区間の速度から加減速して目標速度に向かうので、どこから引き継いでもつながる。
+// ---- パルス掃き出しオブジェクトの基底 ----
+// 派生クラスごとに大きさは違ってよい。派生クラスには次の2つを用意する:
+//   struct Params { ... };                 列に置くパラメータ
+//   explicit Xxx(const Params&) noexcept;  Params から組み立てるコンストラクタ
 class PulseGen {
 public:
-    explicit PulseGen(const PulseParams& p) noexcept : p_(p), left_(p.cycles) {}
-
     // ISR がこの箱を使い始めるときに1回呼ぶ。今の位置・速度から計画を立てる場所。
-    void begin(const AxisState&) noexcept {}
+    virtual void begin(const AxisState& s) noexcept = 0;
 
     // 1周期分進める。この箱がもう終わっていたら何もせず false。
-    bool step(AxisState& s) noexcept {
-        if (left_ == 0) return false;
-        --left_;
-        s.vel = approach(s.vel, p_.target_vel, p_.accel);
-        s.pos += s.vel;
-        return true;
-    }
+    virtual bool step(AxisState& s) noexcept = 0;
 
-private:
-    PulseParams p_;
-    uint32_t    left_;
+protected:
+    // 仮想デストラクタにはしない。箱は上書きして使い回すので、デストラクタは呼ばれない。
+    ~PulseGen() = default;
 };
 
-// 箱を上書きするだけで済むように、デストラクタは何もしない型にしておく。
-static_assert(std::is_trivially_destructible<PulseGen>::value,
-              "PulseGen must be trivially destructible: boxes are overwritten without destroying");
+// ---- 箱 ----
+// 大きさは固定。一番大きい派生クラスが入るようにする。
+// 入らない派生クラスを列に入れると、emplace() の static_assert でビルドエラーになる。
+#ifndef PULSE_BOX_SIZE
+#define PULSE_BOX_SIZE 512
+#endif
+static constexpr std::size_t kPulseBoxSize  = PULSE_BOX_SIZE;
+static constexpr std::size_t kPulseBoxAlign = 8;
 
-// 箱1つ分の生メモリ。
 struct PulseBox {
-    alignas(PulseGen) unsigned char raw[sizeof(PulseGen)];
+    alignas(kPulseBoxAlign) unsigned char raw[kPulseBoxSize];
+    PulseGen* gen;   // raw に作ったオブジェクト（基底クラスとして見たもの）
 };
 
-// SYSTEM_RAM に置く列。count は1以上。
+// 箱の中に派生クラス T を作る。
+template <class T>
+void emplace(PulseBox& b, const typename T::Params& p) noexcept {
+    static_assert(std::is_base_of<PulseGen, T>::value,           "T must derive from PulseGen");
+    static_assert(sizeof(T)  <= kPulseBoxSize,                   "T does not fit in a box: make it smaller or raise PULSE_BOX_SIZE");
+    static_assert(alignof(T) <= kPulseBoxAlign,                  "T needs a larger alignment than a box has");
+    static_assert(std::is_trivially_destructible<T>::value,      "T must be trivially destructible: boxes are overwritten without destroying");
+    b.gen = new (b.raw) T(p);
+}
+
+// ---- 列（SYSTEM_RAM に置く） ----
+// 列の1個分：どの派生クラスを、どのパラメータで作るか。
+struct PulseStep {
+    void (*build)(PulseBox&, const void* params);
+    const void* params;
+};
+
+template <class T>
+void build_as(PulseBox& b, const void* p) noexcept {
+    emplace<T>(b, *static_cast<const typename T::Params*>(p));
+}
+
+// 列の1個分を作る。例: step_of<RampGen>(params)
+// params は、その列が使われ終わるまで残しておくこと（static やグローバルに置く）。
+template <class T>
+PulseStep step_of(const typename T::Params& p) noexcept {
+    PulseStep s = { &build_as<T>, &p };
+    return s;
+}
+
+// 列。count は1以上。
 struct PulseSequence {
-    const PulseParams* params;
-    uint32_t           count;
+    const PulseStep* steps;
+    uint32_t         count;
 };
 
 class PulseAxis {
@@ -136,7 +160,8 @@ public:
             const uint32_t t = tail_.load(std::memory_order_relaxed);
             // 1つは差し替え用に空けておく（depth-1 個まで）
             if (used(head_.load(std::memory_order_acquire), t) >= depth_ - 1) break;
-            new (box(t)) PulseGen(seq_->params[next_++]);
+            const PulseStep& st = seq_->steps[next_++];
+            st.build(box(t), st.params);
             tail_.store(next(t), std::memory_order_release);   // ここで ISR に渡る
             ++made;
         }
@@ -180,9 +205,7 @@ private:
     // 2*depth で回すので「空（head==tail）」と「満杯（used==depth）」を区別できる。
     uint32_t next(uint32_t c) const noexcept { return (c + 1 == 2 * depth_) ? 0 : c + 1; }
     uint32_t used(uint32_t h, uint32_t t) const noexcept { return (t + 2 * depth_ - h) % (2 * depth_); }
-    PulseGen* box(uint32_t c) const noexcept {
-        return reinterpret_cast<PulseGen*>(boxes_[c < depth_ ? c : c - depth_].raw);
-    }
+    PulseBox& box(uint32_t c) const noexcept { return boxes_[c < depth_ ? c : c - depth_]; }
 
     void reset_rings() noexcept {
         head_.store(0, std::memory_order_relaxed);
@@ -202,7 +225,7 @@ private:
         if (switch_req_.load(std::memory_order_acquire)) return false;
         const uint32_t t = tail_.load(std::memory_order_relaxed);
         if (used(head_.load(std::memory_order_acquire), t) >= depth_) return false;   // 通常は起きない
-        new (box(t)) PulseGen(p->params[0]);    // 空いている箱に新しい列の最初の1個
+        p->steps[0].build(box(t), p->steps[0].params);   // 空いている箱に新しい列の最初の1個
         seq_       = p;
         next_      = 1;
         switch_at_ = t;
@@ -229,7 +252,7 @@ private:
         for (uint32_t h = head_.load(std::memory_order_relaxed);
              h != tail_.load(std::memory_order_acquire);
              h = head_.load(std::memory_order_relaxed)) {
-            PulseGen* g = box(h);
+            PulseGen* g = box(h).gen;
             if (!started_) { g->begin(state_); started_ = true; }
             if (g->step(state_)) return kRun;
             head_.store(next(h), std::memory_order_release);   // 使い終わった箱を補充側に返す

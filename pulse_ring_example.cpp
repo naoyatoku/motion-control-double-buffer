@@ -5,7 +5,8 @@
 //    cl /std:c++14 /EHsc /W4 /nologo pulse_ring_example.cpp /Fe:pr.exe && pr.exe
 //  最後に "all passed"、終了コード 0 が期待値。
 //
-//  軸0: 列A を流し、途中で列B に即時差し替え（速度は加減速でつながる）
+//  軸0: 列A を流し、途中で列B に即時差し替え（速度は加減速でつながる）。
+//        列B は RampGen と TableGen が混ざっている
 //  軸1: 列C を流し、途中で非常停止 → 減速停止 → 解除して復帰 → 列D
 //  （非常停止は全軸に効く。軸0 はそのとき止まっているので、すぐ STOPPED になる）
 #include "pulse_ring.hpp"
@@ -19,14 +20,75 @@ PULSE_ATCM_NOINIT static PulsePool<8, 4> g_pool;
 // 非常停止の入力（実機では最優先の GPIO 割り込みで true にする）
 static std::atomic<bool> g_estop(false);
 
+// ---- 派生クラス（大きさは違ってよい） ----
+
+// 派生1: 今の速度から目標速度まで加減速し、決めた周期数だけ進む。どこから引き継いでもつながる。
+class RampGen : public PulseGen {
+public:
+    struct Params {
+        int32_t  target_vel;   // 目指す速度
+        int32_t  accel;        // 1周期あたりの速度変化の上限
+        uint32_t cycles;       // この区間の長さ（周期数）
+    };
+    explicit RampGen(const Params& p) noexcept : p_(p), left_(p.cycles) {}
+
+    void begin(const AxisState&) noexcept override {}
+    bool step(AxisState& s) noexcept override {
+        if (left_ == 0) return false;
+        --left_;
+        s.vel = approach(s.vel, p_.target_vel, p_.accel);
+        s.pos += s.vel;
+        return true;
+    }
+
+private:
+    Params   p_;
+    uint32_t left_;
+};
+
+// 派生2: 速度の表を1周期に1つずつそのまま出す。表を持つので RampGen より大きい。
+// （試しに vel[32] を vel[200] にすると、箱の 512B に入らずビルドエラーになる）
+class TableGen : public PulseGen {
+public:
+    struct Params {
+        int32_t  vel[32];
+        uint32_t count;
+    };
+    explicit TableGen(const Params& p) noexcept : p_(p), i_(0) {}
+
+    void begin(const AxisState&) noexcept override {}
+    bool step(AxisState& s) noexcept override {
+        if (i_ >= p_.count) return false;
+        s.vel = p_.vel[i_++];
+        s.pos += s.vel;
+        return true;
+    }
+
+private:
+    Params   p_;
+    uint32_t i_;
+};
+
 // ---- SYSTEM_RAM（ふつうのグローバル）に置く列 ----
-//                                  目標速度 加速度 周期数
-static const PulseParams kA[] = { {  5, 1, 10 }, { 5, 1, 8 }, { 2, 1, 6 }, { 0, 1, 6 } };
-static const PulseParams kB[] = { { -3, 1, 10 }, { 0, 1, 6 } };
-static const PulseParams kC[] = { {  4, 1, 60 }, { 0, 1, 6 } };
-static const PulseParams kD[] = { {  2, 1, 5 },  { 0, 1, 4 } };
+//                           目標速度 加速度 周期数
+static const RampGen::Params  kRampTo5a = {  5, 1, 10 };
+static const RampGen::Params  kRampTo5b = {  5, 1, 8 };
+static const RampGen::Params  kRampTo2a = {  2, 1, 6 };
+static const TableGen::Params kBackOff  = { { -2, -1, -1, -1, 0, 0 }, 6 };   // 速度の表
+static const RampGen::Params  kRampTo0  = {  0, 1, 6 };
+static const RampGen::Params  kRampToM3 = { -3, 1, 10 };
+static const RampGen::Params  kRampTo4  = {  4, 1, 60 };
+static const RampGen::Params  kRampTo2  = {  2, 1, 5 };
+static const RampGen::Params  kRampTo0s = {  0, 1, 4 };
+
+static const PulseStep kA[] = { step_of<RampGen>(kRampTo5a), step_of<RampGen>(kRampTo5b),
+                                step_of<RampGen>(kRampTo2a), step_of<RampGen>(kRampTo0) };
+static const PulseStep kB[] = { step_of<RampGen>(kRampToM3), step_of<TableGen>(kBackOff),
+                                step_of<RampGen>(kRampTo0) };
+static const PulseStep kC[] = { step_of<RampGen>(kRampTo4),  step_of<RampGen>(kRampTo0) };
+static const PulseStep kD[] = { step_of<RampGen>(kRampTo2),  step_of<RampGen>(kRampTo0s) };
 static const PulseSequence kSeqA = { kA, 4 };
-static const PulseSequence kSeqB = { kB, 2 };
+static const PulseSequence kSeqB = { kB, 3 };
 static const PulseSequence kSeqC = { kC, 2 };
 static const PulseSequence kSeqD = { kD, 2 };
 
@@ -55,6 +117,8 @@ static const char* mode_name(PulseAxis::Mode m) {
 int main() {
     // ---- 起動時：軸数で箱を区切る ----
     const uint32_t depth = g_pool.init(2, 16, 2);   // 2軸、深さ上限16、非常停止の減速 2/周期
+    std::printf("box=%uB  RampGen=%uB  TableGen=%uB\n", (unsigned)kPulseBoxSize,
+                (unsigned)sizeof(RampGen), (unsigned)sizeof(TableGen));
     std::printf("axes=%u depth=%u\n\n", (unsigned)g_pool.axis_count, (unsigned)depth);
     check(depth == 4, "8 boxes / 2 axes = depth 4");
 
