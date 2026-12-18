@@ -8,19 +8,22 @@
 //   箱の大きさを決めておく必要はない。
 // ・列（PulseStep の配列）は SYSTEM_RAM に置く。補充（refill）がそこから
 //   1個ずつリングの中に placement new する。
-// ・動作の変更:
-//     post(seq)                : 今の列の後ろにつなぐ
-//     post_immediate(seq, t)   : 次の ISR の頭で必ず seq に切り替える。
-//                                t は snapshot() で状態を読んだときの値。その後に
-//                                ISR が入っていたら false（計算し直して、もう一度）。
-// ・非常停止とアンダーランは、リングを使わず、軸ごとの減速停止で止める。
+// ・動作を始める・変えるときは、いつも同じ手順:
+//     t = snapshot(s);           今の状態 s を読む
+//     （s から列を計画する）
+//     post_immediate(seq, t);    次の ISR の頭で必ず seq に切り替わる。snapshot() の後に
+//                                ISR が入っていたら false なので、snapshot() からやり直す。
+//   （今の列の後ろにつなぐ機能は、今はない）
+// ・止めるときも特別な処理はしない。減速して止まる列を post_immediate() で渡す。
+//   非常停止そのものはハードウェア（STO など）で担保する。
+// ・リングが空なのに軸が動いていたら（補充が間に合わなかった）、速度を0にして
+//   underrun() を立てる。デバッグで気づくためのもの。
 //
 // 呼ぶ側の約束:
 //   isr_step(), refill()  : パルス ISR から、この順に（refill は ISR の後半で）。
 //                           リングを触るのはこの2つだけなので、リングに排他は要らない。
-//   snapshot(), post_immediate(), post(), taken(), reset_after_stop() など : メインループから
+//   snapshot(), post_immediate() など : メインループから
 
-#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -35,6 +38,25 @@
 #define PULSE_ATCM_NOINIT __attribute__((section(".atcm_noinit")))
 #else
 #define PULSE_ATCM_NOINIT
+#endif
+
+// ---- 割り込み禁止（ごく短い間だけ使う） ----
+// snapshot() と post_immediate() の中で、数命令の間だけパルス ISR を止める。
+// 実機（arm-none-eabi-gcc）では CPSR の I ビットで IRQ を止めて、元に戻す。
+// パルス ISR を FIQ にしている場合や、FSP の割り込み禁止の仕組みを使う場合は、ここを置き換える。
+// PC のサンプルには割り込みがないので、何もしない。
+#if defined(__GNUC__) && defined(__arm__)
+inline uint32_t pulse_irq_save() noexcept {
+    uint32_t cpsr;
+    __asm volatile("mrs %0, cpsr\n\tcpsid i" : "=r"(cpsr) : : "memory");
+    return cpsr;
+}
+inline void pulse_irq_restore(uint32_t cpsr) noexcept {
+    __asm volatile("msr cpsr_c, %0" : : "r"(cpsr) : "memory");
+}
+#else
+inline uint32_t pulse_irq_save() noexcept { return 0; }
+inline void     pulse_irq_restore(uint32_t) noexcept {}
 #endif
 
 // 軸の状態。vel は1周期あたりのパルス数（符号つき）。
@@ -100,46 +122,39 @@ struct PulseSequence {
 
 class PulseAxis {
 public:
-    enum Mode : uint8_t { kRun, kStopping, kStopped };
-
     // 起動時（ISR を動かす前）に1回。全メンバをここで設定する（NOLOAD に置くため）。
-    void init(unsigned char* buf, uint32_t cap, int32_t stop_decel) noexcept {
-        buf_        = buf;
-        cap_        = cap;
-        stop_decel_ = stop_decel;
-        state_.pos  = 0;
-        state_.vel  = 0;
-        tick_.store(0, std::memory_order_relaxed);
-        reset_rings();
-        mode_.store(kRun, std::memory_order_release);
+    void init(unsigned char* buf, uint32_t cap) noexcept {
+        buf_       = buf;
+        cap_       = cap;
+        head_      = 0;
+        tail_      = 0;
+        used_      = 0;
+        count_     = 0;
+        started_   = false;
+        state_.pos = 0;
+        state_.vel = 0;
+        seq_       = nullptr;
+        next_      = 0;
+        switch_seq_ = nullptr;
+        tick_       = 0;
+        underrun_   = false;
+        oversize_   = false;
     }
 
     // ================= パルス ISR =================
     // 周期ごとに1回。差し替えの要求があれば、まずそれを済ませてから1周期進める。
-    void isr_step(bool estop) noexcept {
-        const uint32_t v = tick_.load(std::memory_order_acquire);
-        uint8_t        m = mode_.load(std::memory_order_relaxed);
-        if ((v & 1u) != 0 && m == kRun && !estop) do_switch();
-        tick_.store((v & ~1u) + 2u, std::memory_order_release);   // 要求を消し、周期を1つ進める
-
-        if (m == kStopped) return;
-        if (m == kRun && estop) m = begin_stop();
-        if (m == kRun)          m = run();
-        if (m == kStopping)     run_stop();
+    void isr_step() noexcept {
+        const PulseSequence* p = switch_seq_;
+        if (p != nullptr) {
+            switch_seq_ = nullptr;
+            do_switch(p);
+        }
+        tick_ = tick_ + 1;   // ISR が動いたことを snapshot() / post_immediate() に知らせる
+        run();
     }
 
     // ISR の後半で呼ぶ。空きがある限り、列の次のオブジェクトをリングに作る（最大 max_count 個）。
     uint32_t refill(uint32_t max_count) noexcept {
-        if (mode_.load(std::memory_order_relaxed) != kRun) return 0;
-
-        // post() された列は、今の列を作り終えてから受け取る（後ろにつなぐ）
-        const PulseSequence* p = pending_.load(std::memory_order_acquire);
-        if (p != nullptr && (seq_ == nullptr || next_ >= seq_->count)) {
-            seq_  = p;
-            next_ = 0;
-            pending_.store(nullptr, std::memory_order_release);
-        }
-
         uint32_t made = 0;
         while (made < max_count && seq_ != nullptr && next_ < seq_->count) {
             if (!push(seq_->steps[next_])) break;   // 空きが足りない。次の周期で
@@ -152,56 +167,35 @@ public:
     // ================= メインループ =================
     // 計画のもとにする状態を読む。返す値は post_immediate() に渡す。
     uint32_t snapshot(AxisState& s) const noexcept {
-        for (;;) {
-            const uint32_t t1 = tick_.load(std::memory_order_acquire);
-            s = state_;
-            std::atomic_thread_fence(std::memory_order_acquire);
-            const uint32_t t2 = tick_.load(std::memory_order_relaxed);
-            if (t1 == t2) return t1;   // 読んでいる途中に ISR が入らなかった
-        }
+        const uint32_t key = pulse_irq_save();
+        s = state_;
+        const uint32_t t = tick_;
+        pulse_irq_restore(key);
+        return t;
     }
 
     // snapshot() の後に ISR が1回も入っていなければ、次の ISR の頭で必ず seq に切り替わる（true）。
     // 入っていたら false。そのときは snapshot() からやり直す。
     // 切り替わると、先読みしていたものも実行中のものも捨てて、seq の先頭から始まる。
     // seq の最初のオブジェクトの begin() には、snapshot() で読んだのと同じ状態が渡る。
+    // seq（とその Params）は、次の列に切り替わるまで書き換えないこと。
     bool post_immediate(const PulseSequence* seq, uint32_t tick) noexcept {
-        if (seq == nullptr || seq->count == 0 || (tick & 1u) != 0) return false;
-        if (!all_fit(seq)) return false;
-        if (mode_.load(std::memory_order_acquire) != kRun) return false;
-        if (tick_.load(std::memory_order_acquire) != tick) return false;   // もう ISR が入った
-        switch_seq_ = seq;                                                  // 下の CAS で ISR に渡る
-        uint32_t expected = tick;
-        return tick_.compare_exchange_strong(expected, tick | 1u,
-                                             std::memory_order_acq_rel, std::memory_order_acquire);
-    }
-
-    // 今の列の後ろにつなぐ列を渡す。前に渡した列がまだ受け取られていなければ false（あとで再試行）。
-    bool post(const PulseSequence* seq) noexcept {
         if (seq == nullptr || seq->count == 0) return false;
         if (!all_fit(seq)) return false;
-        if (pending_.load(std::memory_order_acquire) != nullptr) return false;
-        pending_.store(seq, std::memory_order_release);
-        return true;
+        const uint32_t key = pulse_irq_save();
+        const bool     ok  = (tick_ == tick);   // snapshot() の後に ISR が入っていない
+        if (ok) switch_seq_ = seq;              // 次の ISR の頭で拾われる
+        pulse_irq_restore(key);
+        return ok;
     }
 
-    // post() した列を受け取ったか。true なら、その前の列はもう読まれない。
-    bool taken() const noexcept {
-        return pending_.load(std::memory_order_acquire) == nullptr;
+    // 渡した列を最後まで実行し終えたか（リングが空で、作り残しもない）
+    bool finished() const noexcept {
+        return switch_seq_ == nullptr && count_ == 0 && (seq_ == nullptr || next_ >= seq_->count);
     }
 
-    // 停止（kStopped）した後、リングを空にして通常に戻す。非常停止が解除されてから呼ぶ。
-    // kStopped の間は ISR も refill もリングを触らないので、ここで書き換えてよい。
-    bool reset_after_stop() noexcept {
-        if (mode_.load(std::memory_order_acquire) != kStopped) return false;
-        reset_rings();
-        mode_.store(kRun, std::memory_order_release);
-        return true;
-    }
-
-    Mode             mode()     const noexcept { return static_cast<Mode>(mode_.load(std::memory_order_acquire)); }
-    bool             underrun() const noexcept { return underrun_.load(std::memory_order_acquire); }
-    bool             oversize() const noexcept { return oversize_.load(std::memory_order_acquire); }
+    bool             underrun() const noexcept { return underrun_; }
+    bool             oversize() const noexcept { return oversize_; }
     // 以下は表示用（ISR と同時に読むと途中の値もありうる）
     const AxisState& state()      const noexcept { return state_; }
     uint32_t         count()      const noexcept { return count_; }   // リングの中のオブジェクト数
@@ -225,7 +219,7 @@ private:
     bool all_fit(const PulseSequence* seq) noexcept {
         for (uint32_t i = 0; i < seq->count; ++i) {
             if (need(seq->steps[i]) > cap_) {
-                oversize_.store(true, std::memory_order_release);
+                oversize_ = true;
                 assert(!"pulse generator is larger than the axis ring");
                 return false;
             }
@@ -284,57 +278,29 @@ private:
         --count_;
     }
 
-    void reset_rings() noexcept {
-        head_    = 0;
-        tail_    = 0;
-        used_    = 0;
-        count_   = 0;
-        started_ = false;
-        seq_     = nullptr;
-        next_    = 0;
-        switch_seq_ = nullptr;
-        pending_.store(nullptr, std::memory_order_relaxed);
-        underrun_.store(false, std::memory_order_relaxed);
-        oversize_.store(false, std::memory_order_relaxed);
-    }
-
     // ---- ISR：差し替え ----
     // リングを丸ごと空にして、新しい列の最初の1個を作る。空なので必ず入る（all_fit で確認済み）。
-    void do_switch() noexcept {
-        const PulseSequence* p = switch_seq_;
+    void do_switch(const PulseSequence* p) noexcept {
         head_ = 0; tail_ = 0; used_ = 0; count_ = 0;
         push(p->steps[0]);
         started_ = false;   // この後の run() で begin(state_) が呼ばれる
         seq_  = p;
         next_ = 1;
-        pending_.store(nullptr, std::memory_order_release);   // つなぐ予定だった列も捨てる
     }
 
     // ---- ISR：リングの先頭から実行する ----
-    uint8_t run() noexcept {
+    void run() noexcept {
         for (Rec* r = front(); r != nullptr; r = front()) {
             if (!started_) { r->gen->begin(state_); started_ = true; }
-            if (r->gen->step(state_)) return kRun;
+            if (r->gen->step(state_)) return;
             pop();   // 終わったので捨てる。その場所は refill が次に使う
             started_ = false;
         }
-        // 何もない。止まっていれば待機、動いていれば補充が間に合わなかった
+        // 何もない。止まっていれば待機。動いていたら補充が間に合わなかった（パルスはここで止まる）
         if (state_.vel != 0) {
-            underrun_.store(true, std::memory_order_release);
-            return begin_stop();
+            underrun_ = true;
+            state_.vel = 0;
         }
-        return kRun;
-    }
-
-    // ---- ISR：減速停止（非常停止・アンダーラン） ----
-    uint8_t begin_stop() noexcept {
-        mode_.store(kStopping, std::memory_order_release);
-        return kStopping;
-    }
-    void run_stop() noexcept {
-        state_.vel = approach(state_.vel, 0, stop_decel_);
-        state_.pos += state_.vel;
-        if (state_.vel == 0) mode_.store(kStopped, std::memory_order_release);
     }
 
     // リング（ISR と refill だけが触る）
@@ -347,19 +313,16 @@ private:
     bool           started_; // 先頭の1件の begin() を呼んだか
 
     AxisState state_;
-    int32_t   stop_decel_;
 
     // 補充が読んでいる列
     const PulseSequence* seq_;
     uint32_t             next_;
 
-    // メインループとのやりとり
-    std::atomic<uint32_t>             tick_;        // (周期の数 << 1) | 差し替え要求
-    const PulseSequence*              switch_seq_;  // tick_ の CAS で ISR に渡る
-    std::atomic<const PulseSequence*> pending_;     // 後ろにつなぐ列
-    std::atomic<uint8_t>              mode_;
-    std::atomic<bool>                 underrun_;
-    std::atomic<bool>                 oversize_;
+    // メインループとのやりとり（書くのは割り込み禁止の中か ISR の中だけ）
+    volatile uint32_t                      tick_;        // ISR が動いた回数
+    const PulseSequence* volatile          switch_seq_;  // 次の ISR で切り替える列（なければ nullptr）
+    volatile bool                          underrun_;
+    volatile bool                          oversize_;
 };
 
 // バイト列と軸。丸ごと ATCM の .atcm_noinit に置く。
@@ -371,11 +334,11 @@ struct PulsePool {
     uint32_t  bytes_per_axis;
 
     // 起動時に1回。バイト列を n 軸で等分し、各軸に連続した区画を渡す。1軸あたりのバイト数を返す。
-    uint32_t init(uint32_t n, int32_t stop_decel) noexcept {
+    uint32_t init(uint32_t n) noexcept {
         if (n == 0 || n > kMaxAxes) return 0;
         const uint32_t per = (kBytes / n) & ~(kPulseAlign - 1);
         if (per == 0) return 0;
-        for (uint32_t i = 0; i < n; ++i) axes[i].init(&bytes[i * per], per, stop_decel);
+        for (uint32_t i = 0; i < n; ++i) axes[i].init(&bytes[i * per], per);
         axis_count     = n;
         bytes_per_axis = per;
         return per;

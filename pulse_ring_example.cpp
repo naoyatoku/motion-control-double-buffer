@@ -9,8 +9,9 @@
 //        cyc 15 で状態を読んで計画 → その間に ISR が入ったので cyc 16 の post_immediate は失敗
 //        → 読み直してもう一度 → 次の ISR（cyc 16）の頭で、読んだ状態のまま列B に切り替わる。
 //        列B は RampGen と TableGen が混ざっていて、リングの中で大きさが違う
-//  軸1: 列C を流し、途中で非常停止 → 減速停止 → 解除して復帰 → 列D
-//  （非常停止は全軸に効く。軸0 はそのとき止まっているので、すぐ STOPPED になる）
+//  軸1: 列C を流し、途中で非常停止 → 非常停止用の列（減速して止まる）を全軸に post_immediate
+//        → 止まった後、列D を流す。止めるための特別なモードはない
+//  動き始めも、差し替えも、非常停止も、すべて snapshot() → post_immediate() の同じ手順
 #include "pulse_ring.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -18,9 +19,6 @@
 // ---- ATCM ----
 // 実機では PulsePool<128 * 1024, 32> など。ここでは動きが見えるよう小さくする（1軸200バイト）。
 PULSE_ATCM_NOINIT static PulsePool<400, 4> g_pool;
-
-// 非常停止の入力（実機では最優先の GPIO 割り込みで true にする）
-static std::atomic<bool> g_estop(false);
 
 // ---- 派生クラス（大きさは違ってよい） ----
 
@@ -49,7 +47,7 @@ private:
 };
 
 // 派生2: 速度の表を1周期に1つずつそのまま出す。表を持つので RampGen より大きい。
-// （試しに vel[32] を vel[200] にすると、1軸のリングに入らないので post() が false を返す。
+// （試しに vel[32] を vel[200] にすると、1軸のリングに入らないので post_immediate() が false を返す。
 //   デバッグビルドでは assert で止まる）
 class TableGen : public PulseGen {
 public:
@@ -83,6 +81,7 @@ static const RampGen::Params  kRampToM3 = { -3, 1, 10 };
 static const RampGen::Params  kRampTo4  = {  4, 1, 60 };
 static const RampGen::Params  kRampTo2  = {  2, 1, 5 };
 static const RampGen::Params  kRampTo0s = {  0, 1, 4 };
+static const RampGen::Params  kEstop    = {  0, 2, 5 };   // 非常停止：2/周期で速度0まで減速
 
 static const PulseStep kA[] = { step_of<RampGen>(kRampTo5a), step_of<RampGen>(kRampTo5b),
                                 step_of<RampGen>(kRampTo2a), step_of<RampGen>(kRampTo0) };
@@ -95,12 +94,13 @@ static const PulseSequence kSeqB = { kB, 3 };
 static const PulseSequence kSeqC = { kC, 2 };
 static const PulseSequence kSeqD = { kD, 2 };
 
+static const PulseStep     kE[]       = { step_of<RampGen>(kEstop) };
+static const PulseSequence kSeqEstop  = { kE, 1 };
+
 // ---- パルス ISR（周期ごと） ----
 static void pulse_isr() {
-    const bool estop = g_estop.load(std::memory_order_acquire);
-
     // 前半：時間が大事な処理。全軸を1周期進める
-    for (uint32_t i = 0; i < g_pool.axis_count; ++i) g_pool.axes[i].isr_step(estop);
+    for (uint32_t i = 0; i < g_pool.axis_count; ++i) g_pool.axes[i].isr_step();
 
     // ここで各軸の出力（パルス数・方向）をタイマなどのハードウェアに設定する
 
@@ -113,13 +113,21 @@ static void check(bool ok, const char* what) {
     if (!ok) { ++g_fail; std::printf("FAIL: %s\n", what); }
 }
 
-static const char* mode_name(PulseAxis::Mode m) {
-    return m == PulseAxis::kRun ? "run" : (m == PulseAxis::kStopping ? "stopping" : "STOPPED");
+// 列を渡す（メインループから）。実際は s から列を計画する。
+// post_immediate は間に ISR が入ると false なので、状態を読み直して true になるまでやり直す。
+static void switch_to(PulseAxis& ax, const PulseSequence* seq) {
+    AxisState s;
+    while (!ax.post_immediate(seq, ax.snapshot(s))) {}
+}
+
+// 非常停止：全軸に非常停止用の列を渡す
+static void estop_all() {
+    for (uint32_t i = 0; i < g_pool.axis_count; ++i) switch_to(g_pool.axes[i], &kSeqEstop);
 }
 
 int main() {
     // ---- 起動時：バイト列を軸数で分ける ----
-    const uint32_t per = g_pool.init(2, 2);   // 2軸、非常停止の減速 2/周期
+    const uint32_t per = g_pool.init(2);   // 2軸
     std::printf("bytes/axis=%u  RampGen=%uB  TableGen=%uB\n\n", (unsigned)per,
                 (unsigned)sizeof(RampGen), (unsigned)sizeof(TableGen));
     check(per == 200, "400 bytes / 2 axes = 200");
@@ -127,12 +135,11 @@ int main() {
     PulseAxis& ax0 = g_pool.axes[0];
     PulseAxis& ax1 = g_pool.axes[1];
 
-    check(ax0.post(&kSeqA), "post A");
-    check(ax1.post(&kSeqC), "post C");
+    switch_to(ax0, &kSeqA);   // 動き始めも同じ手順
+    switch_to(ax1, &kSeqC);
 
-    std::printf("cyc | ax0  pos vel  n bytes mode     | ax1  pos vel  n bytes mode\n");
+    std::printf("cyc | ax0  pos vel  n bytes | ax1  pos vel  n bytes\n");
     int32_t   prev_vel0 = 0, prev_vel1 = 0;
-    bool      d_posted  = false;
     AxisState planned   = { 0, 0 };
     uint32_t  tick      = 0;
     for (int cyc = 0; cyc < 90; ++cyc) {
@@ -147,22 +154,16 @@ int main() {
             tick = ax0.snapshot(planned);
             check(ax0.post_immediate(&kSeqB, tick), "post_immediate succeeds after re-planning");
         }
-        if (cyc == 45) g_estop.store(true, std::memory_order_release);          // 非常停止
-        if (cyc == 55) g_estop.store(false, std::memory_order_release);         // 解除
-        if (cyc >= 55 && !d_posted && ax1.mode() == PulseAxis::kStopped) {
-            check(ax0.reset_after_stop(), "reset ax0");
-            check(ax1.reset_after_stop(), "reset ax1");
-            d_posted = ax1.post(&kSeqD);
-            check(d_posted, "post D");
-        }
+        if (cyc == 45) estop_all();                                   // 非常停止：次の ISR から全軸が減速
+        if (cyc == 55) switch_to(ax1, &kSeqD);                       // 止まった後、次の動作
 
         pulse_isr();   // 実機では周期割り込み
 
         const AxisState s0 = ax0.state();
         const AxisState s1 = ax1.state();
-        std::printf("%3d | %8d %3d %2u %5u %-8s | %8d %3d %2u %5u %s\n", cyc,
-                    (int)s0.pos, (int)s0.vel, (unsigned)ax0.count(), (unsigned)ax0.used_bytes(), mode_name(ax0.mode()),
-                    (int)s1.pos, (int)s1.vel, (unsigned)ax1.count(), (unsigned)ax1.used_bytes(), mode_name(ax1.mode()));
+        std::printf("%3d | %8d %3d %2u %5u | %8d %3d %2u %5u\n", cyc,
+                    (int)s0.pos, (int)s0.vel, (unsigned)ax0.count(), (unsigned)ax0.used_bytes(),
+                    (int)s1.pos, (int)s1.vel, (unsigned)ax1.count(), (unsigned)ax1.used_bytes());
 
         // post_immediate の直後の ISR で、計画に使った状態から列B の最初（-3 へ加減速）が動いた
         if (cyc == 16) check(s0.vel == approach(planned.vel, -3, 1) && s0.pos == planned.pos + s0.vel,
@@ -173,14 +174,15 @@ int main() {
         check(ax0.used_bytes() <= per && ax1.used_bytes() <= per, "ring never overflows");
         if (cyc >= 17 && cyc <= 24) check(s0.vel < prev_vel0 || s0.vel == -3, "ax0 heads for B (-3) after the switch");
         if (cyc == 44) check(ax0.state().vel == 0 && ax1.state().vel == 4, "before e-stop: ax0 idle, ax1 moving");
-        if (cyc > 45 && cyc < 55) check(ax0.mode() == PulseAxis::kStopped && ax1.mode() != PulseAxis::kRun, "no axis runs during e-stop");
+        if (cyc == 45) check(s1.vel == 2, "e-stop: ax1 decelerates from the very next ISR");
+        if (cyc > 45 && cyc < 55) check(s0.vel == 0 && s1.vel == 0, "both axes stay stopped after the e-stop");
         prev_vel0 = s0.vel;
         prev_vel1 = s1.vel;
     }
 
-    check(ax0.state().vel == 0 && ax0.mode() == PulseAxis::kRun && !ax0.underrun(), "ax0 ends idle");
-    check(ax1.state().vel == 0 && ax1.mode() == PulseAxis::kRun && !ax1.underrun(), "ax1 ends idle after D");
-    check(ax0.count() == 0 && ax1.count() == 0, "rings are empty at the end");
+    check(ax0.state().vel == 0 && !ax0.underrun(), "ax0 ends idle");
+    check(ax1.state().vel == 0 && !ax1.underrun(), "ax1 ends idle after D");
+    check(ax0.finished() && ax1.finished(), "both axes finished their sequences");
     check(!ax0.oversize() && !ax1.oversize(), "nothing was too big");
 
     if (g_fail == 0) { std::printf("\nall passed\n"); return 0; }
