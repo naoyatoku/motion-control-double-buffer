@@ -3,8 +3,8 @@
 // パルス掃き出しオブジェクトのプールとリング（簡単なサンプル）
 //
 // ・ATCM にバイト列を1本置き、起動時に軸数で等分する。
-// ・各軸は自分の区画を「可変長のリング」として使う。掃き出しオブジェクト
-//   （PulseGen の派生クラス）は、それぞれ自分の大きさの分だけ場所を取る。
+// ・各軸は自分の区画を「可変長のリング」（ring_container<PulseGen>）として使う。
+//   掃き出しオブジェクト（PulseGen の派生クラス）は、それぞれ自分の大きさの分だけ場所を取る。
 //   箱の大きさを決めておく必要はない。
 // ・列（PulseStep の配列）は SYSTEM_RAM に置く。列の1個ごとに、作り方を選べる:
 //     step_of<T>(params)      ISR が params からリングの中に作る（コンストラクタは ISR で動く）
@@ -39,6 +39,8 @@
 //   PulsePool::refill_all() : パルス ISR の後半
 //                             リングを触るのはこの2つだけなので、リングに排他は要らない。
 //   snapshot(), post_immediate() など : メインループから
+
+#include "ring_container.hpp"
 
 #include <cassert>
 #include <cstddef>
@@ -232,12 +234,7 @@ public:
 
     void init(unsigned char* buf, uint32_t cap) noexcept {
         work_.set(nullptr, 0);
-        buf_       = buf;
-        cap_       = cap;
-        head_      = 0;
-        tail_      = 0;
-        used_      = 0;
-        count_     = 0;
+        ring_.init(buf, cap);
         started_   = false;
         state_.pos = 0;
         state_.vel = 0;
@@ -304,7 +301,7 @@ public:
 
     // 渡した列を最後まで実行し終えたか（リングが空で、作り残しもない）
     bool finished() const noexcept {
-        return switch_seq_ == nullptr && count_ == 0 && (seq_ == nullptr || next_ >= seq_->count);
+        return switch_seq_ == nullptr && ring_.empty() && (seq_ == nullptr || next_ >= seq_->count);
     }
 
     bool             underrun() const noexcept { return underrun_; }
@@ -312,27 +309,15 @@ public:
     const PulseWork& work()     const noexcept { return work_; }       // 作業領域（peak() と overflow() を開発中に見る）
     // 以下は表示用（ISR と同時に読むと途中の値もありうる）
     const AxisState& state()      const noexcept { return state_; }
-    uint32_t         count()      const noexcept { return count_; }   // リングの中のオブジェクト数
-    uint32_t         used_bytes() const noexcept { return used_; }
-    uint32_t         capacity()   const noexcept { return cap_; }
+    uint32_t         count()      const noexcept { return static_cast<uint32_t>(ring_.count()); }   // リングの中のオブジェクト数
+    uint32_t         used_bytes() const noexcept { return static_cast<uint32_t>(ring_.used()); }
+    uint32_t         capacity()   const noexcept { return static_cast<uint32_t>(ring_.capacity()); }
 
 private:
-    // ---- リングの1件分 ----
-    // [Rec][オブジェクト本体] を8バイト境界で並べる。size は Rec を含めた全体。
-    // gen == nullptr の Rec は「ここから先は使っていない。先頭へ戻る」の印。
-    struct Rec {
-        uint32_t  size;
-        PulseGen* gen;
-    };
-    static uint32_t round_up(uint32_t n) noexcept { return (n + kPulseAlign - 1) & ~(kPulseAlign - 1); }
-    static uint32_t rec_bytes() noexcept { return round_up(static_cast<uint32_t>(sizeof(Rec))); }
-    static uint32_t need(const PulseStep& st) noexcept { return rec_bytes() + round_up(st.size); }
-    Rec* rec_at(uint32_t off) const noexcept { return reinterpret_cast<Rec*>(buf_ + off); }
-
     // 列の中に、この軸のリングより大きいものがないか（あれば一生入らない）
     bool all_fit(const PulseSequence* seq) noexcept {
         for (uint32_t i = 0; i < seq->count; ++i) {
-            if (need(seq->steps[i]) > cap_) {
+            if (!ring_.fits(seq->steps[i].size)) {
                 oversize_ = true;
                 assert(!"pulse generator is larger than the axis ring");
                 return false;
@@ -341,61 +326,15 @@ private:
         return true;
     }
 
-    // 末尾に1件作る。空きが足りなければ false。
+    // 列の1個分をリングの末尾に作る。空きが足りなければ false。
     bool push(const PulseStep& st) noexcept {
-        const uint32_t n = need(st);
-        if (count_ == 0) { head_ = 0; tail_ = 0; used_ = 0; }   // 空なら先頭から
-        uint32_t at;
-        if (tail_ > head_ || count_ == 0) {          // 使用中は [head, tail)
-            if (n <= cap_ - tail_) {
-                at = tail_;
-            } else if (n <= head_) {                  // 末尾に入らないので先頭へ戻る
-                if (cap_ - tail_ >= rec_bytes()) {
-                    Rec* mark = rec_at(tail_);
-                    mark->size = cap_ - tail_;
-                    mark->gen  = nullptr;
-                }
-                used_ += cap_ - tail_;
-                at = 0;
-            } else {
-                return false;
-            }
-        } else {                                      // 一周している。空きは [tail, head)
-            if (n > head_ - tail_) return false;
-            at = tail_;
-        }
-        Rec* r  = rec_at(at);
-        r->gen  = st.build(buf_ + at + rec_bytes(), st.params);
-        r->size = n;
-        tail_   = at + n;
-        used_  += n;
-        ++count_;
-        assert(used_ <= cap_);
-        return true;
-    }
-
-    // 先頭の1件（なければ nullptr）
-    Rec* front() noexcept {
-        if (count_ == 0) return nullptr;
-        if (cap_ - head_ < rec_bytes() || rec_at(head_)->gen == nullptr) {   // 戻りの印
-            used_ -= cap_ - head_;
-            head_  = 0;
-        }
-        return rec_at(head_);
-    }
-
-    // 先頭の1件を捨てる
-    void pop() noexcept {
-        Rec* r  = rec_at(head_);
-        head_  += r->size;
-        used_  -= r->size;
-        --count_;
+        return ring_.emplace_with(st.size, [&](void* where) { return st.build(where, st.params); }) != nullptr;
     }
 
     // ---- ISR：差し替え ----
     // リングを丸ごと空にして、新しい列の最初の1個を作る。空なので必ず入る（all_fit で確認済み）。
     void do_switch(const PulseSequence* p) noexcept {
-        head_ = 0; tail_ = 0; used_ = 0; count_ = 0;
+        ring_.clear();
         push(p->steps[0]);
         started_ = false;   // この後の run() で begin(state_) が呼ばれる
         seq_  = p;
@@ -404,10 +343,10 @@ private:
 
     // ---- ISR：リングの先頭から実行する ----
     void run() noexcept {
-        for (Rec* r = front(); r != nullptr; r = front()) {
-            if (!started_) { work_.reset(); r->gen->begin(state_, work_); started_ = true; }
-            if (r->gen->step(state_)) return;
-            pop();   // 終わったので捨てる。その場所は refill が次に使う
+        for (PulseGen* g = ring_.front(); g != nullptr; g = ring_.front()) {
+            if (!started_) { work_.reset(); g->begin(state_, work_); started_ = true; }
+            if (g->step(state_)) return;
+            ring_.pop_front();   // 終わったので捨てる。その場所は refill が次に使う
             started_ = false;
         }
         // 何もない。止まっていれば待機。動いていたら補充が間に合わなかった（パルスはここで止まる）
@@ -417,14 +356,9 @@ private:
         }
     }
 
-    // リング（ISR と refill だけが触る）
-    unsigned char* buf_;
-    uint32_t       cap_;
-    uint32_t       head_;    // 先頭の1件（実行中）の位置
-    uint32_t       tail_;    // 次に作る位置
-    uint32_t       used_;    // 使っているバイト数（戻りの印の分も含む）
-    uint32_t       count_;   // 入っている件数
-    bool           started_; // 先頭の1件の begin() を呼んだか
+    // リング（ISR と refill だけが触る）。先頭が実行中、その後ろが先読み
+    ring_container<PulseGen> ring_;
+    bool                     started_;   // 先頭の begin() を呼んだか
 
     AxisState state_;
     PulseWork work_;      // いま動いているジェネレータの作業領域
