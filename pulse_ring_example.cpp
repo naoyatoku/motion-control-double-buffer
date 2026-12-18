@@ -12,7 +12,7 @@
 //  軸1: 列C を流し、途中で非常停止 → 非常停止用の列（減速して止まる）を全軸に post_immediate
 //        → 止まった後、列D を流す。止めるための特別なモードはない
 //        列D は作り方を混ぜている: 完成品のコピー（step_copy_of）、SYSTEM_RAM の表を指す
-//        ジェネレータ（RefTableGen）、Params から作る（step_of）
+//        ジェネレータ（RefTableGen）、作業領域に表を計算するジェネレータ（ProfileGen）
 //  動き始めも、差し替えも、非常停止も、すべて snapshot() → post_immediate() の同じ手順
 #include "pulse_ring.hpp"
 #include <cstdio>
@@ -21,6 +21,9 @@
 // ---- ATCM ----
 // 実機では PulsePool<128 * 1024, 32> など。ここでは動きが見えるよう小さくする（1軸200バイト）。
 PULSE_ATCM_NOINIT static PulsePool<400, 4> g_pool;
+
+// 各軸の作業領域（どのメモリでもよい。ここではふつうのグローバル = SYSTEM_RAM）
+alignas(8) static unsigned char g_work[2 * 128];
 
 // 32軸で最悪の場合を測るためだけのプール（1軸512バイト）
 PULSE_ATCM_NOINIT static PulsePool<32 * 512, 32> g_pool32;
@@ -40,7 +43,7 @@ public:
     };
     explicit RampGen(const Params& p) noexcept : p_(p), left_(p.cycles) {}
 
-    void begin(const AxisState&) noexcept override {}
+    void begin(const AxisState&, PulseWork&) noexcept override {}
     bool step(AxisState& s) noexcept override {
         if (left_ == 0) return false;
         --left_;
@@ -65,7 +68,7 @@ public:
     };
     explicit TableGen(const Params& p) noexcept : p_(p), i_(0) {}
 
-    void begin(const AxisState&) noexcept override {}
+    void begin(const AxisState&, PulseWork&) noexcept override {}
     bool step(AxisState& s) noexcept override {
         if (i_ >= p_.count) return false;
         s.vel = p_.vel[i_++];
@@ -88,7 +91,7 @@ public:
     };
     explicit RefTableGen(const Params& p) noexcept : p_(p), i_(0) {}
 
-    void begin(const AxisState&) noexcept override {}
+    void begin(const AxisState&, PulseWork&) noexcept override {}
     bool step(AxisState& s) noexcept override {
         if (i_ >= p_.count) return false;
         s.vel = p_.vel[i_++];
@@ -98,6 +101,36 @@ public:
 
 private:
     Params   p_;
+    uint32_t i_;
+};
+
+// 派生4: begin() で、今の速度から目標速度までの速度の表を、軸の作業領域に計算して、
+// それを1周期ずつ出す。計算に使うメモリは作業領域から取るので、オブジェクトは小さいまま。
+class ProfileGen : public PulseGen {
+public:
+    struct Params {
+        int32_t  target_vel;
+        int32_t  accel;
+        uint32_t cycles;
+    };
+    explicit ProfileGen(const Params& p) noexcept : p_(p), table_(nullptr), i_(0) {}
+
+    void begin(const AxisState& s, PulseWork& work) noexcept override {
+        table_ = work.alloc_array<int32_t>(p_.cycles);   // 足りなければ nullptr（すぐ終わる）
+        if (table_ == nullptr) return;
+        int32_t v = s.vel;
+        for (uint32_t k = 0; k < p_.cycles; ++k) table_[k] = v = approach(v, p_.target_vel, p_.accel);
+    }
+    bool step(AxisState& s) noexcept override {
+        if (table_ == nullptr || i_ >= p_.cycles) return false;
+        s.vel = table_[i_++];
+        s.pos += s.vel;
+        return true;
+    }
+
+private:
+    Params   p_;
+    int32_t* table_;   // 作業領域の中（自分の中ではないので、コピーしても大丈夫）
     uint32_t i_;
 };
 
@@ -112,6 +145,7 @@ static const RampGen::Params  kRampToM3 = { -3, 1, 10 };
 static const RampGen::Params  kRampTo4  = {  4, 1, 60 };
 static const RampGen::Params  kRampTo2  = {  2, 1, 5 };
 static const RampGen::Params  kRampTo0s = {  0, 1, 4 };
+static const ProfileGen::Params kProfTo0 = { 0, 1, 4 };   // 作業領域に表を計算して減速
 
 // 完成品：メインループ（ここでは起動時）に SYSTEM_RAM 上で作っておき、ISR はコピーするだけ
 static const RampGen kPreRampTo2(kRampTo2);
@@ -128,7 +162,7 @@ static const PulseStep kB[] = { step_of<RampGen>(kRampToM3), step_of<TableGen>(k
 static const PulseStep kC[] = { step_of<RampGen>(kRampTo4),  step_of<RampGen>(kRampTo0) };
 static const PulseStep kD[] = { step_copy_of(kPreRampTo2),          // 完成品のコピー
                                 step_of<RefTableGen>(kLong),         // 外の表を指す
-                                step_of<RampGen>(kRampTo0s) };       // Params から作る
+                                step_of<ProfileGen>(kProfTo0) };     // Params から作り、作業領域を使う
 static const PulseSequence kSeqA = { kA, 4 };
 static const PulseSequence kSeqB = { kB, 3 };
 static const PulseSequence kSeqC = { kC, 2 };
@@ -197,6 +231,7 @@ int main() {
     std::printf("bytes/axis=%u  RampGen=%uB  TableGen=%uB  RefTableGen=%uB\n", (unsigned)per,
                 (unsigned)sizeof(RampGen), (unsigned)sizeof(TableGen), (unsigned)sizeof(RefTableGen));
     check(per == 200, "400 bytes / 2 axes = 200");
+    check(g_pool.set_work(g_work, sizeof(g_work)) == 128, "work area: 128 bytes per axis");
 
     // ---- 起動時：最悪の場合を測る（ISR を動かす前） ----
     // 実機ではここで、32軸・本番のジェネレータで測り、warn を超えたら起動を止めるなどする。
@@ -259,6 +294,8 @@ int main() {
     check(ax1.state().vel == 0 && !ax1.underrun(), "ax1 ends idle after D");
     check(ax0.finished() && ax1.finished(), "both axes finished their sequences");
     check(!ax0.oversize() && !ax1.oversize(), "nothing was too big");
+    check(ax1.work().peak() == 16 && !ax1.work().overflow(), "ProfileGen used 16 bytes of the work area");
+    std::printf("work area: ax1 peak=%u of %u bytes\n", (unsigned)ax1.work().peak(), (unsigned)ax1.work().capacity());
 
     // 開発中に見るもの：ISR の時間の最大と、ぎりぎり（50%超え）・間に合わない（周期超え）の回数
     std::printf("\nISR time: max=%u near_limit=%u over=%u (period %u)\n", (unsigned)g_pool.max_time,

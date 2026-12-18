@@ -11,6 +11,8 @@
 //     step_copy_of(prebuilt)  メインループが SYSTEM_RAM に作っておいた完成品を、ISR がリングに
 //                             コピーする（重い計算はメインループで済ませられる）
 //   どちらでも、オブジェクトの実体は必ずリング（TCM）の中に置かれ、そこで実行される。
+// ・動いている間に作業用のメモリが要るジェネレータは、各軸の作業領域（PulseWork）を使える。
+//   1軸で同時に動くのは1つだけなので、begin() の直前に空にして、そのジェネレータが使う。
 // ・大きなデータが要るジェネレータは、自分で好きなメモリ（SYSTEM_RAM の表など）を指してよい。
 //   その表は、そのジェネレータが使われ終わるまで残しておくこと。
 //   ただし、オブジェクトの中に「自分自身の中を指すポインタ」は持たないこと（コピーで壊れる）。
@@ -113,10 +115,13 @@ inline int32_t approach(int32_t v, int32_t target, int32_t step) noexcept {
 // 派生クラスごとに大きさもパラメータも違ってよい。派生クラスには次のものを用意する:
 //   step_of で使うなら        : struct Params { ... }; と explicit Xxx(const Params&) noexcept;
 //   step_copy_of で使うなら   : コピーコンストラクタ（ふつうは書かなくてよい）
+class PulseWork;
+
 class PulseGen {
 public:
     // ISR がこのオブジェクトを使い始めるときに1回呼ぶ。今の位置・速度から計画を立てる場所。
-    virtual void begin(const AxisState& s) noexcept = 0;
+    // work はこの軸の作業領域。空の状態で渡され、このジェネレータが終わるまで使える。
+    virtual void begin(const AxisState& s, PulseWork& work) noexcept = 0;
 
     // 1周期分進める。もう終わっていたら何もせず false。
     virtual bool step(AxisState& s) noexcept = 0;
@@ -127,6 +132,50 @@ protected:
 };
 
 static constexpr uint32_t kPulseAlign = 8;   // リングの中の置き場所はすべて8バイト境界
+
+// ---- 各軸の作業領域（アリーナ） ----
+// その軸でいま動いているジェネレータだけが使う。begin() の直前に空になるので、使えるのは
+// そのジェネレータが終わるまで（次のジェネレータに切り替わったら中身は消える）。
+// 置き場所は呼ぶ側が決める（TCM でも SYSTEM_RAM でもよい）。確保は先頭から切り出すだけで、
+// 時間は一定。個別の解放はない。
+class PulseWork {
+public:
+    void set(unsigned char* buf, uint32_t cap) noexcept {
+        buf_ = buf; cap_ = cap; used_ = 0; peak_ = 0; overflow_ = false;
+    }
+    void reset() noexcept { used_ = 0; }
+
+    // bytes バイトを確保する（8バイト境界）。足りなければ nullptr を返し、overflow() が立つ
+    // （デバッグビルドでは assert で止まる）。
+    void* alloc(uint32_t bytes) noexcept {
+        const uint32_t n = (bytes + kPulseAlign - 1) & ~(kPulseAlign - 1);
+        if (n > cap_ - used_) {
+            overflow_ = true;
+            assert(!"axis work area is too small");
+            return nullptr;
+        }
+        void* p = buf_ + used_;
+        used_ += n;
+        if (used_ > peak_) peak_ = used_;
+        return p;
+    }
+    template <class T>
+    T* alloc_array(uint32_t count) noexcept {
+        static_assert(alignof(T) <= kPulseAlign, "T needs a larger alignment than the work area has");
+        return static_cast<T*>(alloc(count * static_cast<uint32_t>(sizeof(T))));
+    }
+
+    uint32_t capacity() const noexcept { return cap_; }
+    uint32_t peak()     const noexcept { return peak_; }       // これまでの最大使用量（開発中に見る）
+    bool     overflow() const noexcept { return overflow_; }   // 足りなかったことがある
+
+private:
+    unsigned char* buf_;
+    uint32_t       cap_;
+    uint32_t       used_;
+    uint32_t       peak_;
+    bool           overflow_;
+};
 
 // ---- 列（SYSTEM_RAM に置く） ----
 // 列の1個分：どの派生クラスを、どのパラメータで作るか。
@@ -178,7 +227,11 @@ struct PulseSequence {
 class PulseAxis {
 public:
     // 起動時（ISR を動かす前）に1回。全メンバをここで設定する（NOLOAD に置くため）。
+    // 作業領域を渡す（なくてもよい。そのときは alloc が nullptr を返す）。init() の後で呼ぶ。
+    void set_work(unsigned char* buf, uint32_t cap) noexcept { work_.set(buf, cap); }
+
     void init(unsigned char* buf, uint32_t cap) noexcept {
+        work_.set(nullptr, 0);
         buf_       = buf;
         cap_       = cap;
         head_      = 0;
@@ -256,6 +309,7 @@ public:
 
     bool             underrun() const noexcept { return underrun_; }
     bool             oversize() const noexcept { return oversize_; }   // 直前の post_immediate が、リングに入らない列で断られた
+    const PulseWork& work()     const noexcept { return work_; }       // 作業領域（peak() と overflow() を開発中に見る）
     // 以下は表示用（ISR と同時に読むと途中の値もありうる）
     const AxisState& state()      const noexcept { return state_; }
     uint32_t         count()      const noexcept { return count_; }   // リングの中のオブジェクト数
@@ -351,7 +405,7 @@ private:
     // ---- ISR：リングの先頭から実行する ----
     void run() noexcept {
         for (Rec* r = front(); r != nullptr; r = front()) {
-            if (!started_) { r->gen->begin(state_); started_ = true; }
+            if (!started_) { work_.reset(); r->gen->begin(state_, work_); started_ = true; }
             if (r->gen->step(state_)) return;
             pop();   // 終わったので捨てる。その場所は refill が次に使う
             started_ = false;
@@ -373,6 +427,7 @@ private:
     bool           started_; // 先頭の1件の begin() を呼んだか
 
     AxisState state_;
+    PulseWork work_;      // いま動いているジェネレータの作業領域
 
     // 補充が読んでいる列
     const PulseSequence* seq_;
@@ -407,9 +462,11 @@ struct PulsePool {
         if (n == 0 || n > kMaxAxes) return 0;
         const uint32_t per = (kBytes / n) & ~(kPulseAlign - 1);
         if (per == 0) return 0;
-        for (uint32_t i = 0; i < n; ++i) axes[i].init(&bytes[i * per], per);
         axis_count     = n;
         bytes_per_axis = per;
+        work_          = nullptr;
+        work_per_axis  = 0;
+        init_axes();
         period         = period_ticks;
         warn           = static_cast<uint32_t>(static_cast<uint64_t>(period_ticks) * warn_percent / 100);
         clear_time();
@@ -435,6 +492,16 @@ struct PulsePool {
 
     bool near_limit() const noexcept { return near_count != 0; }   // 開発中に見る
 
+    // 各軸の作業領域を、buf（size バイト、8バイト境界）を軸数で等分して渡す。init() の後で呼ぶ。
+    // buf はどのメモリに置いてもよい（速さが要るなら TCM、大きさが要るなら SYSTEM_RAM）。
+    uint32_t set_work(unsigned char* buf, uint32_t size) noexcept {
+        work_         = buf;
+        work_per_axis = (size / axis_count) & ~(kPulseAlign - 1);
+        for (uint32_t i = 0; i < axis_count; ++i) axes[i].set_work(work_ + i * work_per_axis, work_per_axis);
+        return work_per_axis;
+    }
+    uint32_t work_per_axis;
+
     void clear_time() noexcept {
         last_time = 0; max_time = 0; near_count = 0; over_count = 0;
     }
@@ -455,12 +522,18 @@ struct PulsePool {
             refill_all();
         }
         const uint32_t worst = max_time;
-        for (uint32_t i = 0; i < axis_count; ++i) axes[i].init(&bytes[i * bytes_per_axis], bytes_per_axis);
+        init_axes();
+        if (work_ != nullptr) set_work(work_, work_per_axis * axis_count);
         clear_time();
         return worst;
     }
 
 private:
+    void init_axes() noexcept {
+        for (uint32_t i = 0; i < axis_count; ++i) axes[i].init(&bytes[i * bytes_per_axis], bytes_per_axis);
+    }
+
+    unsigned char* work_;
     uint32_t start_;
     bool     switched_[kMaxAxes];
 };
