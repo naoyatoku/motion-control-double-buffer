@@ -29,7 +29,7 @@ public:
     void init(unsigned char (&buf)[M]) noexcept { init(buf, M); }
     void init(unsigned char* buf, std::size_t cap) noexcept {
         buf_ = buf;
-        cap_ = cap & ~(kAlign - 1);
+        cap_ = align_down(cap);
         clear();
     }
 
@@ -45,23 +45,6 @@ public:
             return p;
         });
         return p;
-    }
-
-    // 型を消した版。size バイトの場所を取り、construct(where) で作る（construct は Base* を返す）。
-    // 型の検査は呼ぶ側の責任。空きが足りなければ nullptr。
-    template <class F>
-    Base* emplace_with(std::size_t size, F&& construct) noexcept {
-        const std::size_t n = need(size);
-        std::size_t at;
-        if (!place(n, at)) return nullptr;
-        Rec* r  = rec_at(at);
-        r->obj  = construct(buf_ + at + rec_bytes());
-        r->size = n;
-        tail_   = at + n;
-        used_  += n;
-        ++count_;
-        assert(used_ <= cap_);
-        return r->obj;
     }
 
     // 先頭の要素（なければ nullptr）
@@ -97,14 +80,34 @@ public:
     // size バイトの要素が、空のときなら入るか（false なら、いつまで待っても入らない）
     bool fits(std::size_t size) const noexcept { return need(size) <= cap_; }
 
+    // 8 バイト境界への切り上げ・切り捨て（使う側でも同じ境界で計算するため公開）
+    static constexpr std::size_t align_up(std::size_t n)   noexcept { return (n + kAlign - 1) & ~(kAlign - 1); }
+    static constexpr std::size_t align_down(std::size_t n) noexcept { return n & ~(kAlign - 1); }
+
 private:
+    // size バイトの場所を取り、construct(where) で作る（construct は Base* を返す）。
+    // 空きが足りなければ nullptr。型の検査は emplace_back で済んでいる。
+    template <class F>
+    Base* emplace_with(std::size_t size, F&& construct) noexcept {
+        const std::size_t n = need(size);
+        std::size_t at;
+        if (!place(n, at)) return nullptr;
+        Rec* r  = rec_at(at);
+        r->obj  = construct(buf_ + at + rec_bytes());
+        r->size = n;
+        tail_   = at + n;
+        used_  += n;
+        ++count_;
+        assert(used_ <= cap_);
+        return r->obj;
+    }
+
     struct Rec {
         std::size_t size;   // 見出しを含めた全体
         Base*       obj;    // nullptr なら「先頭へ戻る」印
     };
-    static std::size_t round_up(std::size_t n) noexcept { return (n + kAlign - 1) & ~(kAlign - 1); }
-    static std::size_t rec_bytes() noexcept { return round_up(sizeof(Rec)); }
-    static std::size_t need(std::size_t size) noexcept { return rec_bytes() + round_up(size); }
+    static std::size_t rec_bytes() noexcept { return align_up(sizeof(Rec)); }
+    static std::size_t need(std::size_t size) noexcept { return rec_bytes() + align_up(size); }
     Rec* rec_at(std::size_t off) const noexcept { return reinterpret_cast<Rec*>(buf_ + off); }
 
     // n バイトを置く場所を決める。空きが足りなければ false。

@@ -133,7 +133,12 @@ protected:
     ~PulseGen() = default;
 };
 
-static constexpr uint32_t kPulseAlign = 8;   // リングの中の置き場所はすべて8バイト境界
+using PulseRing = ring_container<PulseGen>;
+
+// 置き場所の境界（8バイト）。数字はリングの1か所だけで決め、作業領域や区画分けも同じ値で計算する。
+static constexpr uint32_t kPulseAlign = static_cast<uint32_t>(PulseRing::kAlign);
+inline uint32_t pulse_align_up(uint32_t n)   noexcept { return static_cast<uint32_t>(PulseRing::align_up(n)); }
+inline uint32_t pulse_align_down(uint32_t n) noexcept { return static_cast<uint32_t>(PulseRing::align_down(n)); }
 
 // ---- 各軸の作業領域（アリーナ） ----
 // その軸でいま動いているジェネレータだけが使う。begin() の直前に空になるので、使えるのは
@@ -150,7 +155,7 @@ public:
     // bytes バイトを確保する（8バイト境界）。足りなければ nullptr を返し、overflow() が立つ
     // （デバッグビルドでは assert で止まる）。
     void* alloc(uint32_t bytes) noexcept {
-        const uint32_t n = (bytes + kPulseAlign - 1) & ~(kPulseAlign - 1);
+        const uint32_t n = pulse_align_up(bytes);
         if (n > cap_ - used_) {
             overflow_ = true;
             assert(!"axis work area is too small");
@@ -180,43 +185,39 @@ private:
 };
 
 // ---- 列（SYSTEM_RAM に置く） ----
-// 列の1個分：どの派生クラスを、どのパラメータで作るか。
+// 列の1個分：どの派生クラスを、何から作るか。
+// make はリングの末尾に作る関数（空きが足りなければ nullptr）。型の検査はリング
+// （ring_container::emplace_back）に任せる。step_of / step_copy_of で make を取り出した時点で、
+// 型の検査がコンパイル時に走る。
 struct PulseStep {
-    PulseGen*   (*build)(void* where, const void* params);   // where に作り、基底ポインタを返す
-    const void* params;                                      // Params か、完成品
-    uint32_t    size;                                        // sizeof(派生クラス)
+    PulseGen*   (*make)(PulseRing& ring, const void* src);
+    const void* src;    // Params か、完成品
+    uint32_t    size;   // sizeof(派生クラス)。リングに入るかを、作る前に調べるのに使う
 };
 
 template <class T>
-PulseGen* build_as(void* where, const void* p) noexcept {
-    return new (where) T(*static_cast<const typename T::Params*>(p));
+PulseGen* make_from_params(PulseRing& ring, const void* params) noexcept {
+    return ring.template emplace_back<T>(*static_cast<const typename T::Params*>(params));
+}
+template <class T>
+PulseGen* make_from_copy(PulseRing& ring, const void* prebuilt) noexcept {
+    return ring.template emplace_back<T>(*static_cast<const T*>(prebuilt));   // コピーコンストラクタで写す
 }
 
-// 列の1個分を作る。例: step_of<RampGen>(params)
+// 列の1個分を、Params から作る。例: step_of<RampGen>(params)
 // params は、その列が使われ終わるまで残しておくこと（static やグローバルに置く）。
 template <class T>
 PulseStep step_of(const typename T::Params& p) noexcept {
-    static_assert(std::is_base_of<PulseGen, T>::value,      "T must derive from PulseGen");
-    static_assert(alignof(T) <= kPulseAlign,                "T needs a larger alignment than the ring has");
-    static_assert(std::is_trivially_destructible<T>::value, "T must be trivially destructible: the ring is overwritten without destroying");
-    PulseStep s = { &build_as<T>, &p, static_cast<uint32_t>(sizeof(T)) };
+    PulseStep s = { &make_from_params<T>, &p, static_cast<uint32_t>(sizeof(T)) };
     return s;
-}
-
-template <class T>
-PulseGen* copy_as(void* where, const void* prebuilt) noexcept {
-    return new (where) T(*static_cast<const T*>(prebuilt));   // 完成品をコピーコンストラクタで写す
 }
 
 // 列の1個分を、完成品のコピーで作る。例: step_copy_of(prebuilt_ramp)
 // prebuilt はメインループで作って SYSTEM_RAM に置き、その列が使われ終わるまで残しておくこと。
 template <class T>
 PulseStep step_copy_of(const T& prebuilt) noexcept {
-    static_assert(std::is_base_of<PulseGen, T>::value,          "T must derive from PulseGen");
-    static_assert(alignof(T) <= kPulseAlign,                    "T needs a larger alignment than the ring has");
-    static_assert(std::is_trivially_destructible<T>::value,     "T must be trivially destructible: the ring is overwritten without destroying");
     static_assert(std::is_nothrow_copy_constructible<T>::value, "T must be copy constructible without throwing");
-    PulseStep s = { &copy_as<T>, &prebuilt, static_cast<uint32_t>(sizeof(T)) };
+    PulseStep s = { &make_from_copy<T>, &prebuilt, static_cast<uint32_t>(sizeof(T)) };
     return s;
 }
 
@@ -328,7 +329,7 @@ private:
 
     // 列の1個分をリングの末尾に作る。空きが足りなければ false。
     bool push(const PulseStep& st) noexcept {
-        return ring_.emplace_with(st.size, [&](void* where) { return st.build(where, st.params); }) != nullptr;
+        return st.make(ring_, st.src) != nullptr;
     }
 
     // ---- ISR：差し替え ----
@@ -357,7 +358,7 @@ private:
     }
 
     // リング（ISR と refill だけが触る）。先頭が実行中、その後ろが先読み
-    ring_container<PulseGen> ring_;
+    PulseRing ring_;
     bool                     started_;   // 先頭の begin() を呼んだか
 
     AxisState state_;
@@ -394,7 +395,7 @@ struct PulsePool {
     // period_ticks は ISR の周期を pulse_now() の単位で（実機: CPU のクロック / 1000 で 1ms）。
     uint32_t init(uint32_t n, uint32_t period_ticks, uint32_t warn_percent = 50) noexcept {
         if (n == 0 || n > kMaxAxes) return 0;
-        const uint32_t per = (kBytes / n) & ~(kPulseAlign - 1);
+        const uint32_t per = pulse_align_down(kBytes / n);
         if (per == 0) return 0;
         axis_count     = n;
         bytes_per_axis = per;
@@ -430,7 +431,7 @@ struct PulsePool {
     // buf はどのメモリに置いてもよい（速さが要るなら TCM、大きさが要るなら SYSTEM_RAM）。
     uint32_t set_work(unsigned char* buf, uint32_t size) noexcept {
         work_         = buf;
-        work_per_axis = (size / axis_count) & ~(kPulseAlign - 1);
+        work_per_axis = pulse_align_down(size / axis_count);
         for (uint32_t i = 0; i < axis_count; ++i) axes[i].set_work(work_ + i * work_per_axis, work_per_axis);
         return work_per_axis;
     }
