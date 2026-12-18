@@ -179,7 +179,10 @@ public:
     // 切り替わると、先読みしていたものも実行中のものも捨てて、seq の先頭から始まる。
     // seq の最初のオブジェクトの begin() には、snapshot() で読んだのと同じ状態が渡る。
     // seq（とその Params）は、次の列に切り替わるまで書き換えないこと。
+    // 列が nullptr や空のとき、リングに入らないとき（oversize() が true）も false。
+    // この2つは、やり直しても成功しない。
     bool post_immediate(const PulseSequence* seq, uint32_t tick) noexcept {
+        oversize_ = false;
         if (seq == nullptr || seq->count == 0) return false;
         if (!all_fit(seq)) return false;
         const uint32_t key = pulse_irq_save();
@@ -195,7 +198,7 @@ public:
     }
 
     bool             underrun() const noexcept { return underrun_; }
-    bool             oversize() const noexcept { return oversize_; }
+    bool             oversize() const noexcept { return oversize_; }   // 直前の post_immediate が、リングに入らない列で断られた
     // 以下は表示用（ISR と同時に読むと途中の値もありうる）
     const AxisState& state()      const noexcept { return state_; }
     uint32_t         count()      const noexcept { return count_; }   // リングの中のオブジェクト数

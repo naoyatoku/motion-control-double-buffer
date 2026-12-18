@@ -113,16 +113,27 @@ static void check(bool ok, const char* what) {
     if (!ok) { ++g_fail; std::printf("FAIL: %s\n", what); }
 }
 
-// 列を渡す（メインループから）。実際は s から列を計画する。
-// post_immediate は間に ISR が入ると false なので、状態を読み直して true になるまでやり直す。
-static void switch_to(PulseAxis& ax, const PulseSequence* seq) {
-    AxisState s;
-    while (!ax.post_immediate(seq, ax.snapshot(s))) {}
+// 列を渡す（メインループから）。成功したら true。
+// post_immediate は間に ISR が入ると false なので、状態を読み直してやり直す。
+// ただし、やり直しても無駄なとき（列が空、リングに入らない）や、何度やっても
+// ISR に割り込まれるとき（計画に時間がかかりすぎ）は、黙って回り続けずに false を返す。
+static bool switch_to(PulseAxis& ax, const PulseSequence* seq) {
+    if (seq == nullptr || seq->count == 0) return false;
+    for (int retry = 0; retry < 10; ++retry) {
+        AxisState s;
+        const uint32_t t = ax.snapshot(s);
+        // 実際はここで s から列を計画する
+        if (ax.post_immediate(seq, t)) return true;
+        if (ax.oversize()) return false;   // リングに入らない列。何度やっても同じ
+    }
+    return false;
 }
 
-// 非常停止：全軸に非常停止用の列を渡す
-static void estop_all() {
-    for (uint32_t i = 0; i < g_pool.axis_count; ++i) switch_to(g_pool.axes[i], &kSeqEstop);
+// 非常停止：全軸に非常停止用の列を渡す。1軸でも渡せなかったら false。
+static bool estop_all() {
+    bool ok = true;
+    for (uint32_t i = 0; i < g_pool.axis_count; ++i) ok = switch_to(g_pool.axes[i], &kSeqEstop) && ok;
+    return ok;
 }
 
 int main() {
@@ -135,8 +146,9 @@ int main() {
     PulseAxis& ax0 = g_pool.axes[0];
     PulseAxis& ax1 = g_pool.axes[1];
 
-    switch_to(ax0, &kSeqA);   // 動き始めも同じ手順
-    switch_to(ax1, &kSeqC);
+    check(!switch_to(ax0, nullptr), "switch_to returns false instead of spinning");
+    check(switch_to(ax0, &kSeqA), "start A");   // 動き始めも同じ手順
+    check(switch_to(ax1, &kSeqC), "start C");
 
     std::printf("cyc | ax0  pos vel  n bytes | ax1  pos vel  n bytes\n");
     int32_t   prev_vel0 = 0, prev_vel1 = 0;
@@ -154,8 +166,8 @@ int main() {
             tick = ax0.snapshot(planned);
             check(ax0.post_immediate(&kSeqB, tick), "post_immediate succeeds after re-planning");
         }
-        if (cyc == 45) estop_all();                                   // 非常停止：次の ISR から全軸が減速
-        if (cyc == 55) switch_to(ax1, &kSeqD);                       // 止まった後、次の動作
+        if (cyc == 45) check(estop_all(), "e-stop");                  // 非常停止：次の ISR から全軸が減速
+        if (cyc == 55) check(switch_to(ax1, &kSeqD), "start D");      // 止まった後、次の動作
 
         pulse_isr();   // 実機では周期割り込み
 
