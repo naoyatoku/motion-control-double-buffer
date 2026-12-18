@@ -2,11 +2,13 @@
 //
 //  ビルドと実行（リポジトリの一番上で）:
 //    g++ -std=c++11 -Wall -Wextra -I. pulse_ring_example.cpp -o pr.exe && ./pr.exe
-//    cl /std:c++14 /EHsc /W4 /nologo pulse_ring_example.cpp /Fe:pr.exe && pr.exe
+//    cl /utf-8 /std:c++14 /EHsc /W4 /nologo pulse_ring_example.cpp /Fe:pr.exe && pr.exe
 //  最後に "all passed"、終了コード 0 が期待値。
 //
-//  軸0: 列A を流し、途中で列B に即時差し替え（速度は加減速でつながる）。
-//        列B は RampGen と TableGen が混ざっている
+//  軸0: 列A を流し、途中で列B に即時差し替え。
+//        cyc 15 で状態を読んで計画 → その間に ISR が入ったので cyc 16 の post_immediate は失敗
+//        → 読み直してもう一度 → 次の ISR（cyc 16）の頭で、読んだ状態のまま列B に切り替わる。
+//        列B は RampGen と TableGen が混ざっていて、リングの中で大きさが違う
 //  軸1: 列C を流し、途中で非常停止 → 減速停止 → 解除して復帰 → 列D
 //  （非常停止は全軸に効く。軸0 はそのとき止まっているので、すぐ STOPPED になる）
 #include "pulse_ring.hpp"
@@ -14,8 +16,8 @@
 #include <cstdlib>
 
 // ---- ATCM ----
-// 実機では PulsePool<256, 32>（箱512B×256個 = 128KB）。ここでは動きが見えるよう小さくする。
-PULSE_ATCM_NOINIT static PulsePool<8, 4> g_pool;
+// 実機では PulsePool<128 * 1024, 32> など。ここでは動きが見えるよう小さくする（1軸200バイト）。
+PULSE_ATCM_NOINIT static PulsePool<400, 4> g_pool;
 
 // 非常停止の入力（実機では最優先の GPIO 割り込みで true にする）
 static std::atomic<bool> g_estop(false);
@@ -47,7 +49,8 @@ private:
 };
 
 // 派生2: 速度の表を1周期に1つずつそのまま出す。表を持つので RampGen より大きい。
-// （試しに vel[32] を vel[200] にすると、箱の 512B に入らずビルドエラーになる）
+// （試しに vel[32] を vel[200] にすると、1軸のリングに入らないので post() が false を返す。
+//   デバッグビルドでは assert で止まる）
 class TableGen : public PulseGen {
 public:
     struct Params {
@@ -115,31 +118,41 @@ static const char* mode_name(PulseAxis::Mode m) {
 }
 
 int main() {
-    // ---- 起動時：軸数で箱を区切る ----
-    const uint32_t depth = g_pool.init(2, 16, 2);   // 2軸、深さ上限16、非常停止の減速 2/周期
-    std::printf("box=%uB  RampGen=%uB  TableGen=%uB\n", (unsigned)kPulseBoxSize,
+    // ---- 起動時：バイト列を軸数で分ける ----
+    const uint32_t per = g_pool.init(2, 2);   // 2軸、非常停止の減速 2/周期
+    std::printf("bytes/axis=%u  RampGen=%uB  TableGen=%uB\n\n", (unsigned)per,
                 (unsigned)sizeof(RampGen), (unsigned)sizeof(TableGen));
-    std::printf("axes=%u depth=%u\n\n", (unsigned)g_pool.axis_count, (unsigned)depth);
-    check(depth == 4, "8 boxes / 2 axes = depth 4");
+    check(per == 200, "400 bytes / 2 axes = 200");
 
     PulseAxis& ax0 = g_pool.axes[0];
     PulseAxis& ax1 = g_pool.axes[1];
 
-    check(ax0.post(&kSeqA, false), "post A");
-    check(ax1.post(&kSeqC, false), "post C");
+    check(ax0.post(&kSeqA), "post A");
+    check(ax1.post(&kSeqC), "post C");
 
-    std::printf("cyc | ax0  pos vel box mode     | ax1  pos vel box mode\n");
-    int32_t prev_vel0 = 0, prev_vel1 = 0;
-    bool    d_posted  = false;
+    std::printf("cyc | ax0  pos vel  n bytes mode     | ax1  pos vel  n bytes mode\n");
+    int32_t   prev_vel0 = 0, prev_vel1 = 0;
+    bool      d_posted  = false;
+    AxisState planned   = { 0, 0 };
+    uint32_t  tick      = 0;
     for (int cyc = 0; cyc < 90; ++cyc) {
         // ---- メインループ側の出来事 ----
-        if (cyc == 15) check(ax0.post(&kSeqB, true), "post B immediately");   // 指示変更
+        if (cyc == 15) {
+            tick = ax0.snapshot(planned);   // 状態を読んで、ここから列B を計画しはじめる
+        }
+        if (cyc == 16) {
+            // 計画している間に ISR（cyc 15）が入ったので、前提が古い → 失敗する
+            check(!ax0.post_immediate(&kSeqB, tick), "post_immediate fails: ISR ran after the snapshot");
+            // 今の状態から計算し直して、もう一度
+            tick = ax0.snapshot(planned);
+            check(ax0.post_immediate(&kSeqB, tick), "post_immediate succeeds after re-planning");
+        }
         if (cyc == 45) g_estop.store(true, std::memory_order_release);          // 非常停止
         if (cyc == 55) g_estop.store(false, std::memory_order_release);         // 解除
         if (cyc >= 55 && !d_posted && ax1.mode() == PulseAxis::kStopped) {
             check(ax0.reset_after_stop(), "reset ax0");
             check(ax1.reset_after_stop(), "reset ax1");
-            d_posted = ax1.post(&kSeqD, false);
+            d_posted = ax1.post(&kSeqD);
             check(d_posted, "post D");
         }
 
@@ -147,14 +160,17 @@ int main() {
 
         const AxisState s0 = ax0.state();
         const AxisState s1 = ax1.state();
-        std::printf("%3d | %8d %3d %3u %-8s | %8d %3d %3u %s\n", cyc,
-                    (int)s0.pos, (int)s0.vel, (unsigned)ax0.used_boxes(), mode_name(ax0.mode()),
-                    (int)s1.pos, (int)s1.vel, (unsigned)ax1.used_boxes(), mode_name(ax1.mode()));
+        std::printf("%3d | %8d %3d %2u %5u %-8s | %8d %3d %2u %5u %s\n", cyc,
+                    (int)s0.pos, (int)s0.vel, (unsigned)ax0.count(), (unsigned)ax0.used_bytes(), mode_name(ax0.mode()),
+                    (int)s1.pos, (int)s1.vel, (unsigned)ax1.count(), (unsigned)ax1.used_bytes(), mode_name(ax1.mode()));
 
+        // post_immediate の直後の ISR で、計画に使った状態から列B の最初（-3 へ加減速）が動いた
+        if (cyc == 16) check(s0.vel == approach(planned.vel, -3, 1) && s0.pos == planned.pos + s0.vel,
+                             "the very next ISR runs B from the planned state");
         // 速度の変化は、通常は加速度1、停止中は減速2を超えない（差し替えでも跳ばない）
         check(std::abs(s0.vel - prev_vel0) <= 1, "ax0 velocity changes smoothly");
         check(std::abs(s1.vel - prev_vel1) <= 2, "ax1 velocity changes smoothly");
-        check(ax0.used_boxes() <= depth && ax1.used_boxes() <= depth, "ring never overflows");
+        check(ax0.used_bytes() <= per && ax1.used_bytes() <= per, "ring never overflows");
         if (cyc >= 17 && cyc <= 24) check(s0.vel < prev_vel0 || s0.vel == -3, "ax0 heads for B (-3) after the switch");
         if (cyc == 44) check(ax0.state().vel == 0 && ax1.state().vel == 4, "before e-stop: ax0 idle, ax1 moving");
         if (cyc > 45 && cyc < 55) check(ax0.mode() == PulseAxis::kStopped && ax1.mode() != PulseAxis::kRun, "no axis runs during e-stop");
@@ -164,7 +180,8 @@ int main() {
 
     check(ax0.state().vel == 0 && ax0.mode() == PulseAxis::kRun && !ax0.underrun(), "ax0 ends idle");
     check(ax1.state().vel == 0 && ax1.mode() == PulseAxis::kRun && !ax1.underrun(), "ax1 ends idle after D");
-    check(ax0.used_boxes() == 0 && ax1.used_boxes() == 0, "rings are empty at the end");
+    check(ax0.count() == 0 && ax1.count() == 0, "rings are empty at the end");
+    check(!ax0.oversize() && !ax1.oversize(), "nothing was too big");
 
     if (g_fail == 0) { std::printf("\nall passed\n"); return 0; }
     std::printf("\n%d check(s) failed\n", g_fail);
