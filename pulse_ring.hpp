@@ -6,8 +6,14 @@
 // ・各軸は自分の区画を「可変長のリング」として使う。掃き出しオブジェクト
 //   （PulseGen の派生クラス）は、それぞれ自分の大きさの分だけ場所を取る。
 //   箱の大きさを決めておく必要はない。
-// ・列（PulseStep の配列）は SYSTEM_RAM に置く。補充（refill）がそこから
-//   1個ずつリングの中に placement new する。
+// ・列（PulseStep の配列）は SYSTEM_RAM に置く。列の1個ごとに、作り方を選べる:
+//     step_of<T>(params)      ISR が params からリングの中に作る（コンストラクタは ISR で動く）
+//     step_copy_of(prebuilt)  メインループが SYSTEM_RAM に作っておいた完成品を、ISR がリングに
+//                             コピーする（重い計算はメインループで済ませられる）
+//   どちらでも、オブジェクトの実体は必ずリング（TCM）の中に置かれ、そこで実行される。
+// ・大きなデータが要るジェネレータは、自分で好きなメモリ（SYSTEM_RAM の表など）を指してよい。
+//   その表は、そのジェネレータが使われ終わるまで残しておくこと。
+//   ただし、オブジェクトの中に「自分自身の中を指すポインタ」は持たないこと（コピーで壊れる）。
 // ・動作を始める・変えるときは、いつも同じ手順:
 //     t = snapshot(s);           今の状態 s を読む
 //     （s から列を計画する）
@@ -19,9 +25,17 @@
 // ・リングが空なのに軸が動いていたら（補充が間に合わなかった）、速度を0にして
 //   underrun() を立てる。デバッグで気づくためのもの。
 //
+// ・ISR の時間:
+//   1回の ISR で作るオブジェクトは、どの軸も最大1個（切り替えた軸は、その周期の補充をしない）。
+//   なので最悪でも「軸数 ×（パルス計算 + 1個の構築）」で頭打ちになる。
+//   PulsePool が毎周期 ISR の時間を測り、周期の warn_percent %（既定 50%）を超えたら
+//   near_count、周期を超えたら over_count を数える。開発中に「ぎりぎりで危ない」と分かる。
+//   起動時に measure_worst_case() で、その装置での最悪の場合を実際に動かして測れる。
+//
 // 呼ぶ側の約束:
-//   isr_step(), refill()  : パルス ISR から、この順に（refill は ISR の後半で）。
-//                           リングを触るのはこの2つだけなので、リングに排他は要らない。
+//   PulsePool::step_all()   : パルス ISR の前半（この後でパルスの出力をハードウェアに書く）
+//   PulsePool::refill_all() : パルス ISR の後半
+//                             リングを触るのはこの2つだけなので、リングに排他は要らない。
 //   snapshot(), post_immediate() など : メインループから
 
 #include <cassert>
@@ -59,6 +73,30 @@ inline uint32_t pulse_irq_save() noexcept { return 0; }
 inline void     pulse_irq_restore(uint32_t) noexcept {}
 #endif
 
+// ---- 時間を測る ----
+// pulse_now() の単位は、実機では CPU のサイクル数（PMCCNTR）、PC では ns。
+// 実機では起動時に1回 pulse_cycle_counter_init() を呼んで、サイクルカウンタを動かしておく。
+#if defined(__GNUC__) && defined(__arm__)
+inline void pulse_cycle_counter_init() noexcept {
+    uint32_t pmcr;
+    __asm volatile("mrc p15, 0, %0, c9, c12, 0" : "=r"(pmcr));
+    __asm volatile("mcr p15, 0, %0, c9, c12, 0" : : "r"(pmcr | 1u | 4u));   // PMCR: E=有効, C=0から
+    __asm volatile("mcr p15, 0, %0, c9, c12, 1" : : "r"(1u << 31));        // PMCNTENSET: サイクルカウンタ
+}
+inline uint32_t pulse_now() noexcept {
+    uint32_t c;
+    __asm volatile("mrc p15, 0, %0, c9, c13, 0" : "=r"(c));                // PMCCNTR
+    return c;
+}
+#else
+#include <chrono>
+inline void     pulse_cycle_counter_init() noexcept {}
+inline uint32_t pulse_now() noexcept {
+    return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+#endif
+
 // 軸の状態。vel は1周期あたりのパルス数（符号つき）。
 struct AxisState {
     int32_t pos;
@@ -72,9 +110,9 @@ inline int32_t approach(int32_t v, int32_t target, int32_t step) noexcept {
 }
 
 // ---- パルス掃き出しオブジェクトの基底 ----
-// 派生クラスごとに大きさもパラメータも違ってよい。派生クラスには次の2つを用意する:
-//   struct Params { ... };                 列に置くパラメータ
-//   explicit Xxx(const Params&) noexcept;  Params から組み立てるコンストラクタ
+// 派生クラスごとに大きさもパラメータも違ってよい。派生クラスには次のものを用意する:
+//   step_of で使うなら        : struct Params { ... }; と explicit Xxx(const Params&) noexcept;
+//   step_copy_of で使うなら   : コピーコンストラクタ（ふつうは書かなくてよい）
 class PulseGen {
 public:
     // ISR がこのオブジェクトを使い始めるときに1回呼ぶ。今の位置・速度から計画を立てる場所。
@@ -94,7 +132,7 @@ static constexpr uint32_t kPulseAlign = 8;   // リングの中の置き場所�
 // 列の1個分：どの派生クラスを、どのパラメータで作るか。
 struct PulseStep {
     PulseGen*   (*build)(void* where, const void* params);   // where に作り、基底ポインタを返す
-    const void* params;
+    const void* params;                                      // Params か、完成品
     uint32_t    size;                                        // sizeof(派生クラス)
 };
 
@@ -111,6 +149,23 @@ PulseStep step_of(const typename T::Params& p) noexcept {
     static_assert(alignof(T) <= kPulseAlign,                "T needs a larger alignment than the ring has");
     static_assert(std::is_trivially_destructible<T>::value, "T must be trivially destructible: the ring is overwritten without destroying");
     PulseStep s = { &build_as<T>, &p, static_cast<uint32_t>(sizeof(T)) };
+    return s;
+}
+
+template <class T>
+PulseGen* copy_as(void* where, const void* prebuilt) noexcept {
+    return new (where) T(*static_cast<const T*>(prebuilt));   // 完成品をコピーコンストラクタで写す
+}
+
+// 列の1個分を、完成品のコピーで作る。例: step_copy_of(prebuilt_ramp)
+// prebuilt はメインループで作って SYSTEM_RAM に置き、その列が使われ終わるまで残しておくこと。
+template <class T>
+PulseStep step_copy_of(const T& prebuilt) noexcept {
+    static_assert(std::is_base_of<PulseGen, T>::value,          "T must derive from PulseGen");
+    static_assert(alignof(T) <= kPulseAlign,                    "T needs a larger alignment than the ring has");
+    static_assert(std::is_trivially_destructible<T>::value,     "T must be trivially destructible: the ring is overwritten without destroying");
+    static_assert(std::is_nothrow_copy_constructible<T>::value, "T must be copy constructible without throwing");
+    PulseStep s = { &copy_as<T>, &prebuilt, static_cast<uint32_t>(sizeof(T)) };
     return s;
 }
 
@@ -143,7 +198,8 @@ public:
 
     // ================= パルス ISR =================
     // 周期ごとに1回。差し替えの要求があれば、まずそれを済ませてから1周期進める。
-    void isr_step() noexcept {
+    // この周期で切り替えたら true（そのときは、この周期の refill() を呼ばない）。
+    bool isr_step() noexcept {
         const PulseSequence* p = switch_seq_;
         if (p != nullptr) {
             switch_seq_ = nullptr;
@@ -151,6 +207,7 @@ public:
         }
         tick_ = tick_ + 1;   // ISR が動いたことを snapshot() / post_immediate() に知らせる
         run();
+        return p != nullptr;
     }
 
     // ISR の後半で呼ぶ。空きがある限り、列の次のオブジェクトをリングに作る（最大 max_count 個）。
@@ -336,14 +393,74 @@ struct PulsePool {
     uint32_t  axis_count;
     uint32_t  bytes_per_axis;
 
+    // ---- ISR の時間の見張り（単位は pulse_now() の単位） ----
+    uint32_t  period;       // ISR の周期
+    uint32_t  warn;         // これを超えたら注意（周期の warn_percent %）
+    uint32_t  last_time;    // 直近の ISR の時間（step_all の頭から refill_all の終わりまで）
+    uint32_t  max_time;     // これまでの最大
+    uint32_t  near_count;   // warn を超えた回数。0 でなければ「ぎりぎりで危ない」
+    uint32_t  over_count;   // 周期を超えた回数。0 でなければ間に合っていない
+
     // 起動時に1回。バイト列を n 軸で等分し、各軸に連続した区画を渡す。1軸あたりのバイト数を返す。
-    uint32_t init(uint32_t n) noexcept {
+    // period_ticks は ISR の周期を pulse_now() の単位で（実機: CPU のクロック / 1000 で 1ms）。
+    uint32_t init(uint32_t n, uint32_t period_ticks, uint32_t warn_percent = 50) noexcept {
         if (n == 0 || n > kMaxAxes) return 0;
         const uint32_t per = (kBytes / n) & ~(kPulseAlign - 1);
         if (per == 0) return 0;
         for (uint32_t i = 0; i < n; ++i) axes[i].init(&bytes[i * per], per);
         axis_count     = n;
         bytes_per_axis = per;
+        period         = period_ticks;
+        warn           = static_cast<uint32_t>(static_cast<uint64_t>(period_ticks) * warn_percent / 100);
+        clear_time();
         return per;
     }
+
+    // ISR の前半：全軸を1周期進める（必要なら切り替える）。この後でパルスの出力を書く。
+    void step_all() noexcept {
+        start_ = pulse_now();
+        for (uint32_t i = 0; i < axis_count; ++i) switched_[i] = axes[i].isr_step();
+    }
+
+    // ISR の後半：切り替えなかった軸だけ、1個ずつ補充する。ISR の時間を記録する。
+    void refill_all() noexcept {
+        for (uint32_t i = 0; i < axis_count; ++i) {
+            if (!switched_[i]) axes[i].refill(1);
+        }
+        last_time = pulse_now() - start_;
+        if (last_time > max_time) max_time = last_time;
+        if (last_time > warn)     ++near_count;
+        if (last_time > period)   ++over_count;
+    }
+
+    bool near_limit() const noexcept { return near_count != 0; }   // 開発中に見る
+
+    void clear_time() noexcept {
+        last_time = 0; max_time = 0; near_count = 0; over_count = 0;
+    }
+
+    // 起動時（ISR を動かす前）に呼ぶ。その装置での最悪の場合を実際に動かして、最大の時間を返す。
+    //   1周期目: 全軸が同じ周期に heavy へ切り替わる（全軸で1個ずつ構築）
+    //   2周期目: 全軸が heavy の2個目を補充する（全軸で1個ずつ構築）
+    // heavy には、いちばん重いジェネレータを2個以上並べた列を渡す。
+    // 測った後は、全軸を init し直し、時間の記録も消す。戻り値を warn と比べて判断する。
+    uint32_t measure_worst_case(const PulseSequence* heavy) noexcept {
+        for (uint32_t i = 0; i < axis_count; ++i) {
+            AxisState s;
+            axes[i].post_immediate(heavy, axes[i].snapshot(s));
+        }
+        clear_time();
+        for (int k = 0; k < 2; ++k) {
+            step_all();
+            refill_all();
+        }
+        const uint32_t worst = max_time;
+        for (uint32_t i = 0; i < axis_count; ++i) axes[i].init(&bytes[i * bytes_per_axis], bytes_per_axis);
+        clear_time();
+        return worst;
+    }
+
+private:
+    uint32_t start_;
+    bool     switched_[kMaxAxes];
 };

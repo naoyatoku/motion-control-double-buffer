@@ -11,6 +11,8 @@
 //        列B は RampGen と TableGen が混ざっていて、リングの中で大きさが違う
 //  軸1: 列C を流し、途中で非常停止 → 非常停止用の列（減速して止まる）を全軸に post_immediate
 //        → 止まった後、列D を流す。止めるための特別なモードはない
+//        列D は作り方を混ぜている: 完成品のコピー（step_copy_of）、SYSTEM_RAM の表を指す
+//        ジェネレータ（RefTableGen）、Params から作る（step_of）
 //  動き始めも、差し替えも、非常停止も、すべて snapshot() → post_immediate() の同じ手順
 #include "pulse_ring.hpp"
 #include <cstdio>
@@ -19,6 +21,12 @@
 // ---- ATCM ----
 // 実機では PulsePool<128 * 1024, 32> など。ここでは動きが見えるよう小さくする（1軸200バイト）。
 PULSE_ATCM_NOINIT static PulsePool<400, 4> g_pool;
+
+// 32軸で最悪の場合を測るためだけのプール（1軸512バイト）
+PULSE_ATCM_NOINIT static PulsePool<32 * 512, 32> g_pool32;
+
+// ISR の周期。pulse_now() の単位で書く（PC では ns。実機では CPU のクロック / 1000）
+static const uint32_t kPeriod1ms = 1000000;
 
 // ---- 派生クラス（大きさは違ってよい） ----
 
@@ -70,6 +78,29 @@ private:
     uint32_t i_;
 };
 
+// 派生3: 大きな速度の表を、自分の中には持たずに外（SYSTEM_RAM など）を指す。
+// オブジェクトは小さいままなので、リング（TCM）を圧迫しない。表は使い終わるまで残しておくこと。
+class RefTableGen : public PulseGen {
+public:
+    struct Params {
+        const int32_t* vel;     // 表の先頭（好きなメモリに置いてよい）
+        uint32_t       count;
+    };
+    explicit RefTableGen(const Params& p) noexcept : p_(p), i_(0) {}
+
+    void begin(const AxisState&) noexcept override {}
+    bool step(AxisState& s) noexcept override {
+        if (i_ >= p_.count) return false;
+        s.vel = p_.vel[i_++];
+        s.pos += s.vel;
+        return true;
+    }
+
+private:
+    Params   p_;
+    uint32_t i_;
+};
+
 // ---- SYSTEM_RAM（ふつうのグローバル）に置く列 ----
 //                           目標速度 加速度 周期数
 static const RampGen::Params  kRampTo5a = {  5, 1, 10 };
@@ -81,6 +112,13 @@ static const RampGen::Params  kRampToM3 = { -3, 1, 10 };
 static const RampGen::Params  kRampTo4  = {  4, 1, 60 };
 static const RampGen::Params  kRampTo2  = {  2, 1, 5 };
 static const RampGen::Params  kRampTo0s = {  0, 1, 4 };
+
+// 完成品：メインループ（ここでは起動時）に SYSTEM_RAM 上で作っておき、ISR はコピーするだけ
+static const RampGen kPreRampTo2(kRampTo2);
+
+// SYSTEM_RAM に置いた大きな表（ここでは短いが、何KBあってもリングは使わない）
+static const int32_t kLongTable[] = { 2, 2, 2, 2, 1, 1, 1, 0 };
+static const RefTableGen::Params kLong = { kLongTable, sizeof(kLongTable) / sizeof(kLongTable[0]) };
 static const RampGen::Params  kEstop    = {  0, 2, 5 };   // 非常停止：2/周期で速度0まで減速
 
 static const PulseStep kA[] = { step_of<RampGen>(kRampTo5a), step_of<RampGen>(kRampTo5b),
@@ -88,24 +126,40 @@ static const PulseStep kA[] = { step_of<RampGen>(kRampTo5a), step_of<RampGen>(kR
 static const PulseStep kB[] = { step_of<RampGen>(kRampToM3), step_of<TableGen>(kBackOff),
                                 step_of<RampGen>(kRampTo0) };
 static const PulseStep kC[] = { step_of<RampGen>(kRampTo4),  step_of<RampGen>(kRampTo0) };
-static const PulseStep kD[] = { step_of<RampGen>(kRampTo2),  step_of<RampGen>(kRampTo0s) };
+static const PulseStep kD[] = { step_copy_of(kPreRampTo2),          // 完成品のコピー
+                                step_of<RefTableGen>(kLong),         // 外の表を指す
+                                step_of<RampGen>(kRampTo0s) };       // Params から作る
 static const PulseSequence kSeqA = { kA, 4 };
 static const PulseSequence kSeqB = { kB, 3 };
 static const PulseSequence kSeqC = { kC, 2 };
-static const PulseSequence kSeqD = { kD, 2 };
+static const PulseSequence kSeqD = { kD, 3 };
 
 static const PulseStep     kE[]       = { step_of<RampGen>(kEstop) };
 static const PulseSequence kSeqEstop  = { kE, 1 };
 
+// 起動時の最悪ケースの測定用：標準でいちばん重いジェネレータ（ここでは TableGen）を2個
+static const PulseStep     kH[]       = { step_of<TableGen>(kBackOff), step_of<TableGen>(kBackOff) };
+static const PulseSequence kSeqHeavy  = { kH, 2 };
+
 // ---- パルス ISR（周期ごと） ----
 static void pulse_isr() {
-    // 前半：時間が大事な処理。全軸を1周期進める
-    for (uint32_t i = 0; i < g_pool.axis_count; ++i) g_pool.axes[i].isr_step();
+    // 前半：全軸を1周期進める（必要なら切り替える）
+    g_pool.step_all();
 
-    // ここで各軸の出力（パルス数・方向）をタイマなどのハードウェアに設定する
+    // ここで各軸の出力（パルス数・方向）をタイマのバッファレジスタに書く。
+    // 次の 1ms の境目でハードウェアが反映する
 
-    // 後半：空いた箱の補充（1軸1個まで。ISR の時間の上限が読める）
-    for (uint32_t i = 0; i < g_pool.axis_count; ++i) g_pool.axes[i].refill(1);
+    // 後半：切り替えなかった軸だけ1個ずつ補充し、ISR の時間を記録する
+    g_pool.refill_all();
+}
+
+// 起動時に、最悪の場合が周期の warn_percent % に収まるかを確かめる
+template <class Pool>
+static bool check_worst_case(Pool& pool, const char* name) {
+    const uint32_t worst = pool.measure_worst_case(&kSeqHeavy);
+    std::printf("%s: worst ISR = %u (%.2f%% of the period, warn at %u)\n", name, (unsigned)worst,
+                100.0 * worst / pool.period, (unsigned)pool.warn);
+    return worst <= pool.warn;
 }
 
 static int g_fail = 0;
@@ -138,10 +192,19 @@ static bool estop_all() {
 
 int main() {
     // ---- 起動時：バイト列を軸数で分ける ----
-    const uint32_t per = g_pool.init(2);   // 2軸
-    std::printf("bytes/axis=%u  RampGen=%uB  TableGen=%uB\n\n", (unsigned)per,
-                (unsigned)sizeof(RampGen), (unsigned)sizeof(TableGen));
+    pulse_cycle_counter_init();
+    const uint32_t per = g_pool.init(2, kPeriod1ms);   // 2軸、1ms、周期の50%を超えたら注意
+    std::printf("bytes/axis=%u  RampGen=%uB  TableGen=%uB  RefTableGen=%uB\n", (unsigned)per,
+                (unsigned)sizeof(RampGen), (unsigned)sizeof(TableGen), (unsigned)sizeof(RefTableGen));
     check(per == 200, "400 bytes / 2 axes = 200");
+
+    // ---- 起動時：最悪の場合を測る（ISR を動かす前） ----
+    // 実機ではここで、32軸・本番のジェネレータで測り、warn を超えたら起動を止めるなどする。
+    // PC の値は参考（OS に割り込まれると大きく出ることがある）
+    g_pool32.init(32, kPeriod1ms);
+    check(check_worst_case(g_pool32, "32 axes"), "32 axes: worst case within 50% of 1ms");
+    check(check_worst_case(g_pool,   " 2 axes"), "2 axes: worst case within 50% of 1ms");
+    std::printf("\n");
 
     PulseAxis& ax0 = g_pool.axes[0];
     PulseAxis& ax1 = g_pool.axes[1];
@@ -196,6 +259,10 @@ int main() {
     check(ax1.state().vel == 0 && !ax1.underrun(), "ax1 ends idle after D");
     check(ax0.finished() && ax1.finished(), "both axes finished their sequences");
     check(!ax0.oversize() && !ax1.oversize(), "nothing was too big");
+
+    // 開発中に見るもの：ISR の時間の最大と、ぎりぎり（50%超え）・間に合わない（周期超え）の回数
+    std::printf("\nISR time: max=%u near_limit=%u over=%u (period %u)\n", (unsigned)g_pool.max_time,
+                (unsigned)g_pool.near_count, (unsigned)g_pool.over_count, (unsigned)g_pool.period);
 
     if (g_fail == 0) { std::printf("\nall passed\n"); return 0; }
     std::printf("\n%d check(s) failed\n", g_fail);
