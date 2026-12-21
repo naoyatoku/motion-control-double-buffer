@@ -51,9 +51,16 @@
 //                             箱を触るのはこれだけなので、箱に排他は要らない。
 //   snapshot(), post_immediate(), in_use() など : メインループから
 
-#include "ring_container.hpp"
-
 #include <cassert>
+
+// container.hpp は、プロジェクトの _Assert(条件, 書式, ...) を使う。
+// このリポジトリだけでビルドするときのために、なければ assert で代わりにする。
+// （プロジェクトで _Assert が関数のときは、ここの3行を消して、その宣言を先に include する）
+#ifndef _Assert
+#define _Assert(cond, ...) assert(cond)
+#endif
+#include "container.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <new>
@@ -139,19 +146,27 @@ public:
     // 1周期分進める。もう終わっていたら何もせず false。
     virtual bool step(AxisState& s) noexcept = 0;
 
-protected:
-    // 仮想デストラクタにはしない。箱の場所は上書きして使い回すので、デストラクタは呼ばれない。
+    // 仮想デストラクタにはしない。派生クラスは trivially destructible に限る（StepOf / StepCopyOf で
+    // 検査する）ので、container::clear() が基底のデストラクタを呼んでも何もしない。
     ~PulseGen() = default;
 };
 
-// 軸ごとの箱。ring_container を「1個だけ入れる入れ物」として使う（作る前に clear() する）。
-// 型の検査（PulseGen の派生か、境界、デストラクタ不要か）は emplace_back がコンパイル時に行う。
-using PulseBox = ring_container<PulseGen>;
+// 軸ごとの箱。container の番号 0 だけを使う（作る前に clear() する）。
+using PulseBox = container<PulseGen, 1>;
 
-// 置き場所の境界（8バイト）。数字は ring_container の1か所だけで決め、作業領域や区画分けも同じ値で計算する。
-static constexpr uint32_t kPulseAlign = static_cast<uint32_t>(PulseBox::kAlign);
-inline uint32_t pulse_align_up(uint32_t n)   noexcept { return static_cast<uint32_t>(PulseBox::align_up(n)); }
-inline uint32_t pulse_align_down(uint32_t n) noexcept { return static_cast<uint32_t>(PulseBox::align_down(n)); }
+// 置き場所の境界（8バイト）。箱、作業領域、区画分けは、すべてこの値でそろえる。
+static constexpr uint32_t kPulseAlign = 8;
+inline uint32_t pulse_align_up(uint32_t n)   noexcept { return (n + kPulseAlign - 1) & ~(kPulseAlign - 1); }
+inline uint32_t pulse_align_down(uint32_t n) noexcept { return n & ~(kPulseAlign - 1); }
+
+// T が箱に入れてよいジェネレータか（コンパイル時に検査する）
+template <class T>
+struct pulse_gen_check {
+    static_assert(std::is_base_of<PulseGen, T>::value,      "T must derive from PulseGen");
+    static_assert(alignof(T) <= kPulseAlign,                "T needs a larger alignment than the box has");
+    static_assert(std::is_trivially_destructible<T>::value, "T must be trivially destructible: the box is reused without destroying");
+    static constexpr bool ok = true;
+};
 
 // ---- 各軸の作業領域（アリーナ） ----
 // その軸でいま動いているジェネレータだけが使う。begin() の直前に空になるので、使えるのは
@@ -199,15 +214,18 @@ private:
 
 // ---- 列（SYSTEM_RAM に置く） ----
 // 列の1個分 = 「どの派生クラスを、何から作るか」を知っているオブジェクト。
-// ISR は make() を呼ぶだけで、型は StepOf / StepCopyOf の中の emplace_back<T> が知っている。
+// ISR は make() を呼ぶだけで、型は StepOf / StepCopyOf の中の create<T> が知っている。
 class PulseStep {
 public:
-    virtual PulseGen* make(PulseBox& box) const noexcept = 0;     // 箱に作る（入らなければ nullptr）
+    virtual PulseGen* make(PulseBox& box) const noexcept = 0;     // 空の箱に作る
     uint32_t size() const noexcept { return size_; }              // sizeof(派生クラス)。入るかを作る前に調べる
+
+    // 仮想デストラクタにはしない。派生クラスは trivially destructible（PulsePlan で検査する）なので、
+    // container::clear() が基底のデストラクタを呼んでも何もしない。
+    ~PulseStep() = default;
 
 protected:
     constexpr explicit PulseStep(uint32_t size) noexcept : size_(size) {}
-    ~PulseStep() = default;   // 基底ポインタ経由では消さない
 
 private:
     uint32_t size_;
@@ -217,11 +235,12 @@ private:
 // Params は中にコピーして持つので、渡した元の変数は消えてもよい。
 template <class T>
 class StepOf : public PulseStep {
+    static_assert(pulse_gen_check<T>::ok, "");
 public:
     constexpr explicit StepOf(const typename T::Params& params) noexcept
         : PulseStep(static_cast<uint32_t>(sizeof(T))), params_(params) {}
 
-    PulseGen* make(PulseBox& box) const noexcept override { return box.template emplace_back<T>(params_); }
+    PulseGen* make(PulseBox& box) const noexcept override { return &box.template create<T>(0, params_); }
 
 private:
     typename T::Params params_;
@@ -231,12 +250,13 @@ private:
 // 完成品は中にコピーして持つ（重い計算はメインループで済ませ、ISR は箱に写すだけ）。
 template <class T>
 class StepCopyOf : public PulseStep {
+    static_assert(pulse_gen_check<T>::ok, "");
 public:
     static_assert(std::is_nothrow_copy_constructible<T>::value, "T must be copy constructible without throwing");
     constexpr explicit StepCopyOf(const T& prebuilt) noexcept
         : PulseStep(static_cast<uint32_t>(sizeof(T))), prebuilt_(prebuilt) {}
 
-    PulseGen* make(PulseBox& box) const noexcept override { return box.template emplace_back<T>(prebuilt_); }
+    PulseGen* make(PulseBox& box) const noexcept override { return &box.template create<T>(0, prebuilt_); }
 
 private:
     T prebuilt_;
@@ -258,48 +278,45 @@ struct PulseSequence {
 template <uint32_t kMaxSteps, uint32_t kBytes>
 class PulsePlan {
 public:
-    PulsePlan() noexcept { store_.init(bytes_); clear(); }
+    PulsePlan() noexcept : store_(bytes_) { clear(); }
 
     void clear() noexcept {
         store_.clear();
-        seq_.steps = steps_;
+        seq_.steps = store_.base_adr();   // container のポインタの配列が、そのまま列になる
         seq_.count = 0;
     }
 
     // Params から作るステップを足す。入りきらなければ false（デバッグビルドでは assert で止まる）
     template <class T>
-    bool add(const typename T::Params& params) noexcept {
-        return room() && keep(store_.template emplace_back<StepOf<T>>(params));
-    }
+    bool add(const typename T::Params& params) noexcept { return put<StepOf<T>>(params); }
     // 完成品をコピーするステップを足す
     template <class T>
-    bool add_copy(const T& prebuilt) noexcept {
-        return room() && keep(store_.template emplace_back<StepCopyOf<T>>(prebuilt));
-    }
+    bool add_copy(const T& prebuilt) noexcept { return put<StepCopyOf<T>>(prebuilt); }
 
     const PulseSequence* sequence() const noexcept { return &seq_; }
     uint32_t             count()    const noexcept { return seq_.count; }
     uint32_t             used()     const noexcept { return static_cast<uint32_t>(store_.used()); }   // 容量チューニング用
 
 private:
-    bool room() const noexcept {
-        if (seq_.count < kMaxSteps) return true;
-        assert(!"PulsePlan: too many steps");
-        return false;
-    }
-    bool keep(const PulseStep* st) noexcept {
-        if (st == nullptr) {
+    template <class S, class A>
+    bool put(const A& a) noexcept {
+        static_assert(std::is_trivially_destructible<S>::value, "a step must be trivially destructible");
+        if (seq_.count >= kMaxSteps) {
+            assert(!"PulsePlan: too many steps");
+            return false;
+        }
+        if (!store_.template can_create<S>()) {
             assert(!"PulsePlan: out of bytes");
             return false;
         }
-        steps_[seq_.count++] = st;
+        store_.template create<S>(seq_.count, a);   // seq_.count 番目に作る
+        ++seq_.count;
         return true;
     }
 
-    // ステップの置き場所。先頭から順に作るだけ（取り出しはしない）
+    // ステップの置き場所。番号順に作るだけ
     alignas(kPulseAlign) unsigned char bytes_[kBytes];
-    ring_container<PulseStep>          store_;
-    const PulseStep*                   steps_[kMaxSteps];
+    container<PulseStep, kMaxSteps>    store_;
     PulseSequence                      seq_;
 };
 
@@ -396,7 +413,7 @@ private:
     // 列の中に、この軸の箱より大きいものがないか（あれば一生入らない）
     bool all_fit(const PulseSequence* seq) noexcept {
         for (uint32_t i = 0; i < seq->count; ++i) {
-            if (!box_.fits(seq->steps[i]->size())) {
+            if (seq->steps[i]->size() > box_.capacity()) {   // 箱の先頭は8バイト境界なので、大きさだけで決まる
                 oversize_ = true;
                 assert(!"pulse generator is larger than the axis box");
                 return false;
@@ -415,7 +432,6 @@ private:
                 if (built || seq_ == nullptr || next_ >= seq_->count) break;   // 作るものがない／もう1個作った
                 box_.clear();                                   // 前のジェネレータの場所を空ける
                 cur_     = seq_->steps[next_++]->make(box_);    // 入ることは post_immediate で確認済み
-                assert(cur_ != nullptr);
                 built    = true;
                 started_ = false;
             }
