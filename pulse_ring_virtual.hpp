@@ -152,6 +152,11 @@ protected:
     ~PulseGen() = default;
 };
 
+// 軸ごとの箱。次に書き込める位置（data()）と、大きさ・使用量（capacity()、used()）を container が持つ。
+// ジェネレータは make() が data() の位置に作る（container の create() は使わないので used() は 0 のまま。
+// data() は常に箱の先頭 = 8バイト境界）。
+using PulseBox = container<PulseGen, 1>;
+
 // 置き場所の境界（8バイト）。箱、作業領域、区画分けは、すべてこの値でそろえる。
 static constexpr uint32_t kPulseAlign = 8;
 inline uint32_t pulse_align_up(uint32_t n)   noexcept { return (n + kPulseAlign - 1) & ~(kPulseAlign - 1); }
@@ -332,9 +337,7 @@ public:
     // buf / cap がこの軸の箱になる。
     void init(unsigned char* buf, uint32_t cap) noexcept {
         work_.set(nullptr, 0);
-        box_        = buf;
-        box_cap_    = cap;
-        box_used_   = 0;
+        box_.init(buf, cap);
         cur_        = nullptr;
         started_    = false;
         state_.pos  = 0;
@@ -414,14 +417,14 @@ public:
     // 以下は表示用（ISR と同時に読むと途中の値もありうる）
     const AxisState& state()      const noexcept { return state_; }
     bool             running()    const noexcept { return cur_ != nullptr; }   // 箱にジェネレータがいる
-    uint32_t         used_bytes() const noexcept { return box_used_; }   // 箱の中のジェネレータの大きさ
-    uint32_t         capacity()   const noexcept { return box_cap_; }
+    uint32_t         used_bytes() const noexcept { return cur_ != nullptr ? seq_->steps[next_ - 1]->size() : 0; }   // 箱の中のジェネレータの大きさ
+    uint32_t         capacity()   const noexcept { return static_cast<uint32_t>(box_.capacity()); }
 
 private:
     // 列の中に、この軸の箱より大きいものがないか（あれば一生入らない）
     bool all_fit(const PulseSequence* seq) noexcept {
         for (uint32_t i = 0; i < seq->count; ++i) {
-            if (seq->steps[i]->size() > box_cap_) {   // 箱の先頭は8バイト境界なので、大きさだけで決まる
+            if (seq->steps[i]->size() > box_.capacity()) {   // 箱の先頭は8バイト境界なので、大きさだけで決まる
                 oversize_ = true;
                 assert(!"pulse generator is larger than the axis box");
                 return false;
@@ -438,17 +441,16 @@ private:
         for (;;) {
             if (cur_ == nullptr) {
                 if (built || seq_ == nullptr || next_ >= seq_->count) break;   // 作るものがない／もう1個作った
-                // 前のジェネレータの上に作る（trivially destructible なので、消す処理は要らない）
+                // 前のジェネレータの上に作る（trivially destructible なので、消す処理は要らない）。
+                // make() には箱の先頭と残り容量だけを渡す（入らなければ作らずに nullptr）
                 const PulseStep& st = *seq_->steps[next_++];
-                cur_ = st.make(box_, box_cap_);   // 入らなければ作らずに nullptr
+                cur_ = st.make(box_.data(), static_cast<uint32_t>(box_.capacity() - box_.used()));
                 if (cur_ == nullptr) {
                     // post_immediate で確認済みなので、ここには来ないはず。来たら作り間違い。
                     // リリースビルドでは、このステップを飛ばして、この周期は出すものなしにする。
                     assert(!"pulse generator does not fit the axis box");
-                    box_used_ = 0;
                     break;
                 }
-                box_used_ = st.size();
                 built    = true;
                 started_ = false;
             }
@@ -464,10 +466,8 @@ private:
         }
     }
 
-    // 箱（ISR だけが触る）。init() で渡されたバイト列そのもの（8バイト境界）
-    unsigned char* box_;
-    uint32_t       box_cap_;
-    uint32_t       box_used_;   // 表示用：最後に作ったジェネレータの大きさ
+    // 箱（ISR だけが触る）。init() で渡されたバイト列（8バイト境界）
+    PulseBox  box_;
     PulseGen* cur_;       // 箱の中で動いているジェネレータ（いなければ nullptr）
     bool      started_;   // cur_ の begin() を呼んだか
 

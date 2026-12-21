@@ -7,7 +7,7 @@
 //   足すだけにしてある:
 //     [追加] バッファを「先頭とバイト数」で渡す init() と、そのためのコンストラクタ、既定コンストラクタ
 //            （プールの一部を渡すときや、コンストラクタが走らない NOLOAD に置くとき用）
-//     [追加] capacity()、can_create<T>()（作る前に入るかを調べる）
+//     [追加] capacity()、can_create<T>()（作る前に入るかを調べる）、data()（次に書き込める位置）
 //     [変更] ループの int を std::size_t に（符号の比較の警告を消すため。動きは同じ）
 //     [変更] buf_ と cap_ に既定値（既存のコンストラクタはこれまでどおり設定する）
 //   _Assert は元のまま、プロジェクトのものを使う（このファイルでは定義しない）。
@@ -86,6 +86,7 @@ public:
     static constexpr std::size_t size() { return N; }
     std::size_t used() const { return used_; }   // 容量チューニング用
     std::size_t capacity() const { return cap_; }   // [追加] バッファのバイト数
+    unsigned char* data() const { return buf_ + used_; }   // [追加] 次に書き込める位置（使用中の分の後ろ。残りは capacity() - used()）
 
 	Base* const* base_adr()const{	return ptr_;	}			//ベースアドレスを返します。
 
