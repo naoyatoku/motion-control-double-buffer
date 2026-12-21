@@ -146,13 +146,11 @@ public:
     // 1周期分進める。もう終わっていたら何もせず false。
     virtual bool step(AxisState& s) noexcept = 0;
 
-    // 仮想デストラクタにはしない。派生クラスは trivially destructible に限る（StepOf / StepCopyOf で
-    // 検査する）ので、container::clear() が基底のデストラクタを呼んでも何もしない。
+protected:
+    // 仮想デストラクタにはしない。箱の場所は上書きして使い回すので、デストラクタは呼ばれない。
+    // そのため派生クラスは trivially destructible に限る（StepOf / StepCopyOf で検査する）。
     ~PulseGen() = default;
 };
-
-// 軸ごとの箱。container の番号 0 だけを使う（作る前に clear() する）。
-using PulseBox = container<PulseGen, 1>;
 
 // 置き場所の境界（8バイト）。箱、作業領域、区画分けは、すべてこの値でそろえる。
 static constexpr uint32_t kPulseAlign = 8;
@@ -214,14 +212,16 @@ private:
 
 // ---- 列（SYSTEM_RAM に置く） ----
 // 列の1個分 = 「どの派生クラスを、何から作るか」を知っているオブジェクト。
-// ISR は make() を呼ぶだけで、型は StepOf / StepCopyOf の中の create<T> が知っている。
+// ISR は make() を呼ぶだけで、型は StepOf / StepCopyOf の中の placement new が知っている。
 class PulseStep {
 public:
-    virtual PulseGen* make(PulseBox& box) const noexcept = 0;     // 空の箱に作る
+    // where（軸の箱の先頭。8バイト境界）に作る。cap は where から使えるバイト数。
+    // 入らなければ（sizeof(派生クラス) > cap）何も書かずに nullptr を返す。
+    virtual PulseGen* make(void* where, uint32_t cap) const noexcept = 0;
     uint32_t size() const noexcept { return size_; }              // sizeof(派生クラス)。入るかを作る前に調べる
 
     // 仮想デストラクタにはしない。派生クラスは trivially destructible（PulsePlan で検査する）なので、
-    // container::clear() が基底のデストラクタを呼んでも何もしない。
+    // PulsePlan の container::clear() が基底のデストラクタを呼んでも何もしない。
     ~PulseStep() = default;
 
 protected:
@@ -240,7 +240,10 @@ public:
     constexpr explicit StepOf(const typename T::Params& params) noexcept
         : PulseStep(static_cast<uint32_t>(sizeof(T))), params_(params) {}
 
-    PulseGen* make(PulseBox& box) const noexcept override { return &box.template create<T>(0, params_); }
+    PulseGen* make(void* where, uint32_t cap) const noexcept override {
+        if (sizeof(T) > cap) return nullptr;   // 入らない。箱の外には書かない
+        return new (where) T(params_);
+    }
 
 private:
     typename T::Params params_;
@@ -256,7 +259,10 @@ public:
     constexpr explicit StepCopyOf(const T& prebuilt) noexcept
         : PulseStep(static_cast<uint32_t>(sizeof(T))), prebuilt_(prebuilt) {}
 
-    PulseGen* make(PulseBox& box) const noexcept override { return &box.template create<T>(0, prebuilt_); }
+    PulseGen* make(void* where, uint32_t cap) const noexcept override {
+        if (sizeof(T) > cap) return nullptr;   // 入らない。箱の外には書かない
+        return new (where) T(prebuilt_);
+    }
 
 private:
     T prebuilt_;
@@ -326,7 +332,9 @@ public:
     // buf / cap がこの軸の箱になる。
     void init(unsigned char* buf, uint32_t cap) noexcept {
         work_.set(nullptr, 0);
-        box_.init(buf, cap);
+        box_        = buf;
+        box_cap_    = cap;
+        box_used_   = 0;
         cur_        = nullptr;
         started_    = false;
         state_.pos  = 0;
@@ -406,14 +414,14 @@ public:
     // 以下は表示用（ISR と同時に読むと途中の値もありうる）
     const AxisState& state()      const noexcept { return state_; }
     bool             running()    const noexcept { return cur_ != nullptr; }   // 箱にジェネレータがいる
-    uint32_t         used_bytes() const noexcept { return static_cast<uint32_t>(box_.used()); }
-    uint32_t         capacity()   const noexcept { return static_cast<uint32_t>(box_.capacity()); }
+    uint32_t         used_bytes() const noexcept { return box_used_; }   // 箱の中のジェネレータの大きさ
+    uint32_t         capacity()   const noexcept { return box_cap_; }
 
 private:
     // 列の中に、この軸の箱より大きいものがないか（あれば一生入らない）
     bool all_fit(const PulseSequence* seq) noexcept {
         for (uint32_t i = 0; i < seq->count; ++i) {
-            if (seq->steps[i]->size() > box_.capacity()) {   // 箱の先頭は8バイト境界なので、大きさだけで決まる
+            if (seq->steps[i]->size() > box_cap_) {   // 箱の先頭は8バイト境界なので、大きさだけで決まる
                 oversize_ = true;
                 assert(!"pulse generator is larger than the axis box");
                 return false;
@@ -430,8 +438,17 @@ private:
         for (;;) {
             if (cur_ == nullptr) {
                 if (built || seq_ == nullptr || next_ >= seq_->count) break;   // 作るものがない／もう1個作った
-                box_.clear();                                   // 前のジェネレータの場所を空ける
-                cur_     = seq_->steps[next_++]->make(box_);    // 入ることは post_immediate で確認済み
+                // 前のジェネレータの上に作る（trivially destructible なので、消す処理は要らない）
+                const PulseStep& st = *seq_->steps[next_++];
+                cur_ = st.make(box_, box_cap_);   // 入らなければ作らずに nullptr
+                if (cur_ == nullptr) {
+                    // post_immediate で確認済みなので、ここには来ないはず。来たら作り間違い。
+                    // リリースビルドでは、このステップを飛ばして、この周期は出すものなしにする。
+                    assert(!"pulse generator does not fit the axis box");
+                    box_used_ = 0;
+                    break;
+                }
+                box_used_ = st.size();
                 built    = true;
                 started_ = false;
             }
@@ -447,8 +464,10 @@ private:
         }
     }
 
-    // 箱（ISR だけが触る）
-    PulseBox  box_;
+    // 箱（ISR だけが触る）。init() で渡されたバイト列そのもの（8バイト境界）
+    unsigned char* box_;
+    uint32_t       box_cap_;
+    uint32_t       box_used_;   // 表示用：最後に作ったジェネレータの大きさ
     PulseGen* cur_;       // 箱の中で動いているジェネレータ（いなければ nullptr）
     bool      started_;   // cur_ の begin() を呼んだか
 
