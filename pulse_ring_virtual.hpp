@@ -14,8 +14,10 @@
 //     StepOf<T>(params)       ISR が params から箱の中に作る（コンストラクタは ISR で動く）
 //     StepCopyOf<T>(prebuilt) メインループが作っておいた完成品を、ISR が箱にコピーする
 //                             （重い計算はメインループで済ませられる）
-//   どちらでも、オブジェクトの実体は必ず箱（TCM）の中に置かれ、そこで実行される。
-//   StepOf / StepCopyOf は、Params や完成品を自分の中にコピーして持つ。
+//     StepArgsOf<T, A...>     ISR がコンストラクタの引数から箱の中に作る（Params 構造体が要らない）
+//   どれでも、オブジェクトの実体は必ず箱（TCM）の中に置かれ、そこで実行される。
+//   StepOf / StepCopyOf / StepArgsOf は、Params・完成品・引数を自分の中にコピーして持つ。
+// ・C++11 で書いてある（C++14 以降の機能は使わない）。
 // ・命令を受けてから列を組み立てるときは PulsePlan を使う。関数のローカル変数で計画を立て、
 //   PulsePlan に add() すると、中にコピーされる。PulsePlan は軸ごとに2つ用意し、
 //   in_use() でない方に組み立てる（今動いている列の PulsePlan は書き換えない）。
@@ -64,6 +66,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <new>
+#include <tuple>
 #include <type_traits>
 
 // ---- 置き場所 ----
@@ -82,38 +85,38 @@
 // パルス ISR を FIQ にしている場合や、FSP の割り込み禁止の仕組みを使う場合は、ここを置き換える。
 // PC のサンプルには割り込みがないので、何もしない。
 #if defined(__GNUC__) && defined(__arm__)
-inline uint32_t pulse_irq_save() noexcept {
+inline uint32_t pulse_irq_save() {
     uint32_t cpsr;
     __asm volatile("mrs %0, cpsr\n\tcpsid i" : "=r"(cpsr) : : "memory");
     return cpsr;
 }
-inline void pulse_irq_restore(uint32_t cpsr) noexcept {
+inline void pulse_irq_restore(uint32_t cpsr) {
     __asm volatile("msr cpsr_c, %0" : : "r"(cpsr) : "memory");
 }
 #else
-inline uint32_t pulse_irq_save() noexcept { return 0; }
-inline void     pulse_irq_restore(uint32_t) noexcept {}
+inline uint32_t pulse_irq_save() { return 0; }
+inline void     pulse_irq_restore(uint32_t) {}
 #endif
 
 // ---- 時間を測る ----
 // pulse_now() の単位は、実機では CPU のサイクル数（PMCCNTR）、PC では ns。
 // 実機では起動時に1回 pulse_cycle_counter_init() を呼んで、サイクルカウンタを動かしておく。
 #if defined(__GNUC__) && defined(__arm__)
-inline void pulse_cycle_counter_init() noexcept {
+inline void pulse_cycle_counter_init() {
     uint32_t pmcr;
     __asm volatile("mrc p15, 0, %0, c9, c12, 0" : "=r"(pmcr));
     __asm volatile("mcr p15, 0, %0, c9, c12, 0" : : "r"(pmcr | 1u | 4u));   // PMCR: E=有効, C=0から
     __asm volatile("mcr p15, 0, %0, c9, c12, 1" : : "r"(1u << 31));        // PMCNTENSET: サイクルカウンタ
 }
-inline uint32_t pulse_now() noexcept {
+inline uint32_t pulse_now() {
     uint32_t c;
     __asm volatile("mrc p15, 0, %0, c9, c13, 0" : "=r"(c));                // PMCCNTR
     return c;
 }
 #else
 #include <chrono>
-inline void     pulse_cycle_counter_init() noexcept {}
-inline uint32_t pulse_now() noexcept {
+inline void     pulse_cycle_counter_init() {}
+inline uint32_t pulse_now() {
     return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
 }
@@ -125,7 +128,7 @@ struct AxisState {
     int32_t vel;
 };
 
-inline int32_t approach(int32_t v, int32_t target, int32_t step) noexcept {
+inline int32_t approach(int32_t v, int32_t target, int32_t step) {
     if (v < target) return (target - v > step) ? v + step : target;
     if (v > target) return (v - target > step) ? v - step : target;
     return v;
@@ -133,18 +136,19 @@ inline int32_t approach(int32_t v, int32_t target, int32_t step) noexcept {
 
 // ---- パルス掃き出しオブジェクトの基底 ----
 // 派生クラスごとに大きさもパラメータも違ってよい。派生クラスには次のものを用意する:
-//   StepOf で使うなら         : struct Params { ... }; と explicit Xxx(const Params&) noexcept;
+//   StepOf で使うなら         : struct Params { ... }; と explicit Xxx(const Params&);
 //   StepCopyOf で使うなら     : コピーコンストラクタ（ふつうは書かなくてよい）
+//   StepArgsOf で使うなら     : 好きな引数のコンストラクタ
 class PulseWork;
 
 class PulseGen {
 public:
     // ISR がこのオブジェクトを使い始めるときに1回呼ぶ。今の位置・速度から計画を立てる場所。
     // work はこの軸の作業領域。空の状態で渡され、このジェネレータが終わるまで使える。
-    virtual void begin(const AxisState& s, PulseWork& work) noexcept = 0;
+    virtual void begin(const AxisState& s, PulseWork& work) = 0;
 
     // 1周期分進める。もう終わっていたら何もせず false。
-    virtual bool step(AxisState& s) noexcept = 0;
+    virtual bool step(AxisState& s) = 0;
 
 protected:
     // 仮想デストラクタにはしない。箱の場所は上書きして使い回すので、デストラクタは呼ばれない。
@@ -159,8 +163,8 @@ using PulseBox = container<PulseGen, 1>;
 
 // 置き場所の境界（8バイト）。箱、作業領域、区画分けは、すべてこの値でそろえる。
 static constexpr uint32_t kPulseAlign = 8;
-inline uint32_t pulse_align_up(uint32_t n)   noexcept { return (n + kPulseAlign - 1) & ~(kPulseAlign - 1); }
-inline uint32_t pulse_align_down(uint32_t n) noexcept { return n & ~(kPulseAlign - 1); }
+inline uint32_t pulse_align_up(uint32_t n) { return (n + kPulseAlign - 1) & ~(kPulseAlign - 1); }
+inline uint32_t pulse_align_down(uint32_t n) { return n & ~(kPulseAlign - 1); }
 
 // T が箱に入れてよいジェネレータか（コンパイル時に検査する）
 template <class T>
@@ -178,14 +182,14 @@ struct pulse_gen_check {
 // 時間は一定。個別の解放はない。
 class PulseWork {
 public:
-    void set(unsigned char* buf, uint32_t cap) noexcept {
+    void set(unsigned char* buf, uint32_t cap) {
         buf_ = buf; cap_ = cap; used_ = 0; peak_ = 0; overflow_ = false;
     }
-    void reset() noexcept { used_ = 0; }
+    void reset() { used_ = 0; }
 
     // bytes バイトを確保する（8バイト境界）。足りなければ nullptr を返し、overflow() が立つ
     // （デバッグビルドでは assert で止まる）。
-    void* alloc(uint32_t bytes) noexcept {
+    void* alloc(uint32_t bytes) {
         const uint32_t n = pulse_align_up(bytes);
         if (n > cap_ - used_) {
             overflow_ = true;
@@ -198,14 +202,14 @@ public:
         return p;
     }
     template <class T>
-    T* alloc_array(uint32_t count) noexcept {
+    T* alloc_array(uint32_t count) {
         static_assert(alignof(T) <= kPulseAlign, "T needs a larger alignment than the work area has");
         return static_cast<T*>(alloc(count * static_cast<uint32_t>(sizeof(T))));
     }
 
-    uint32_t capacity() const noexcept { return cap_; }
-    uint32_t peak()     const noexcept { return peak_; }       // これまでの最大使用量（開発中に見る）
-    bool     overflow() const noexcept { return overflow_; }   // 足りなかったことがある
+    uint32_t capacity() const { return cap_; }
+    uint32_t peak()     const { return peak_; }       // これまでの最大使用量（開発中に見る）
+    bool     overflow() const { return overflow_; }   // 足りなかったことがある
 
 private:
     unsigned char* buf_;
@@ -222,15 +226,15 @@ class PulseStep {
 public:
     // where（軸の箱の先頭。8バイト境界）に作る。cap は where から使えるバイト数。
     // 入らなければ（sizeof(派生クラス) > cap）何も書かずに nullptr を返す。
-    virtual PulseGen* make(void* where, uint32_t cap) const noexcept = 0;
-    uint32_t size() const noexcept { return size_; }              // sizeof(派生クラス)。入るかを作る前に調べる
+    virtual PulseGen* make(void* where, uint32_t cap) const = 0;
+    uint32_t size() const { return size_; }              // sizeof(派生クラス)。入るかを作る前に調べる
 
     // 仮想デストラクタにはしない。派生クラスは trivially destructible（PulsePlan で検査する）なので、
     // PulsePlan の container::clear() が基底のデストラクタを呼んでも何もしない。
     ~PulseStep() = default;
 
 protected:
-    constexpr explicit PulseStep(uint32_t size) noexcept : size_(size) {}
+    constexpr explicit PulseStep(uint32_t size) : size_(size) {}
 
 private:
     uint32_t size_;
@@ -242,10 +246,10 @@ template <class T>
 class StepOf : public PulseStep {
     static_assert(pulse_gen_check<T>::ok, "");
 public:
-    constexpr explicit StepOf(const typename T::Params& params) noexcept
+    constexpr explicit StepOf(const typename T::Params& params)
         : PulseStep(static_cast<uint32_t>(sizeof(T))), params_(params) {}
 
-    PulseGen* make(void* where, uint32_t cap) const noexcept override {
+    PulseGen* make(void* where, uint32_t cap) const override {
         if (sizeof(T) > cap) return nullptr;   // 入らない。箱の外には書かない
         return new (where) T(params_);
     }
@@ -260,17 +264,47 @@ template <class T>
 class StepCopyOf : public PulseStep {
     static_assert(pulse_gen_check<T>::ok, "");
 public:
-    static_assert(std::is_nothrow_copy_constructible<T>::value, "T must be copy constructible without throwing");
-    constexpr explicit StepCopyOf(const T& prebuilt) noexcept
+    constexpr explicit StepCopyOf(const T& prebuilt)
         : PulseStep(static_cast<uint32_t>(sizeof(T))), prebuilt_(prebuilt) {}
 
-    PulseGen* make(void* where, uint32_t cap) const noexcept override {
+    PulseGen* make(void* where, uint32_t cap) const override {
         if (sizeof(T) > cap) return nullptr;   // 入らない。箱の外には書かない
         return new (where) T(prebuilt_);
     }
 
 private:
     T prebuilt_;
+};
+
+// コンストラクタの引数から作る。例: plan.add_args<RampGen>(vel, 1, 10u);
+// Params 構造体がなくても、T のどのコンストラクタでも使える。引数は中にコピーして持つ
+// （ローカル変数を渡してよい。ただしローカル変数を指すポインタや参照は渡さないこと）。
+// C++11 には std::index_sequence がないので、引数を並べ直すための番号の列を自前で作る。
+template <std::size_t... I> struct pulse_index_seq {};
+template <std::size_t N, std::size_t... I>
+struct pulse_make_index : pulse_make_index<N - 1, N - 1, I...> {};
+template <std::size_t... I>
+struct pulse_make_index<0, I...> { typedef pulse_index_seq<I...> type; };
+
+template <class T, class... A>
+class StepArgsOf : public PulseStep {
+    static_assert(pulse_gen_check<T>::ok, "");
+public:
+    explicit StepArgsOf(const A&... a)
+        : PulseStep(static_cast<uint32_t>(sizeof(T))), args_(a...) {}
+
+    PulseGen* make(void* where, uint32_t cap) const override {
+        if (sizeof(T) > cap) return nullptr;   // 入らない。箱の外には書かない
+        return build(where, typename pulse_make_index<sizeof...(A)>::type());
+    }
+
+private:
+    template <std::size_t... I>
+    PulseGen* build(void* where, pulse_index_seq<I...>) const {
+        return new (where) T(std::get<I>(args_)...);   // 持っている引数を順に渡す
+    }
+
+    std::tuple<A...> args_;
 };
 
 // 列。count は1以上。
@@ -284,14 +318,15 @@ struct PulseSequence {
 //   plan.clear();
 //   plan.add<RampGen>(params);         params はローカル変数でよい（中にコピーされる）
 //   plan.add_copy(prebuilt);           完成品もローカル変数でよい
+//   plan.add_args<RampGen>(v, 1, 10u); コンストラクタの引数をそのまま渡す（中にコピーされる）
 //   ax.post_immediate(plan.sequence(), t);
 // 渡した後、その軸が in_use(plan.sequence()) の間は、clear() も add() もしないこと。
 template <uint32_t kMaxSteps, uint32_t kBytes>
 class PulsePlan {
 public:
-    PulsePlan() noexcept : store_(bytes_) { clear(); }
+    PulsePlan() : store_(bytes_) { clear(); }
 
-    void clear() noexcept {
+    void clear() {
         store_.clear();
         seq_.steps = store_.base_adr();   // container のポインタの配列が、そのまま列になる
         seq_.count = 0;
@@ -299,18 +334,21 @@ public:
 
     // Params から作るステップを足す。入りきらなければ false（デバッグビルドでは assert で止まる）
     template <class T>
-    bool add(const typename T::Params& params) noexcept { return put<StepOf<T>>(params); }
+    bool add(const typename T::Params& params) { return put<StepOf<T>>(params); }
     // 完成品をコピーするステップを足す
     template <class T>
-    bool add_copy(const T& prebuilt) noexcept { return put<StepCopyOf<T>>(prebuilt); }
+    bool add_copy(const T& prebuilt) { return put<StepCopyOf<T>>(prebuilt); }
+    // コンストラクタの引数から作るステップを足す。例: plan.add_args<RampGen>(vel, 1, 10u);
+    template <class T, class... A>
+    bool add_args(const A&... a) { return put<StepArgsOf<T, typename std::decay<A>::type...>>(a...); }
 
-    const PulseSequence* sequence() const noexcept { return &seq_; }
-    uint32_t             count()    const noexcept { return seq_.count; }
-    uint32_t             used()     const noexcept { return static_cast<uint32_t>(store_.used()); }   // 容量チューニング用
+    const PulseSequence* sequence() const { return &seq_; }
+    uint32_t             count()    const { return seq_.count; }
+    uint32_t             used()     const { return static_cast<uint32_t>(store_.used()); }   // 容量チューニング用
 
 private:
-    template <class S, class A>
-    bool put(const A& a) noexcept {
+    template <class S, class... A>
+    bool put(const A&... a) {
         static_assert(std::is_trivially_destructible<S>::value, "a step must be trivially destructible");
         if (seq_.count >= kMaxSteps) {
             assert(!"PulsePlan: too many steps");
@@ -320,7 +358,7 @@ private:
             assert(!"PulsePlan: out of bytes");
             return false;
         }
-        store_.template create<S>(seq_.count, a);   // seq_.count 番目に作る
+        store_.template create<S>(seq_.count, a...);   // seq_.count 番目に作る
         ++seq_.count;
         return true;
     }
@@ -335,7 +373,7 @@ class PulseAxis {
 public:
     // 起動時（ISR を動かす前）に1回。全メンバをここで設定する（NOLOAD に置くため）。
     // buf / cap がこの軸の箱になる。
-    void init(unsigned char* buf, uint32_t cap) noexcept {
+    void init(unsigned char* buf, uint32_t cap) {
         work_.set(nullptr, 0);
         box_.init(buf, cap);
         cur_        = nullptr;
@@ -351,11 +389,11 @@ public:
     }
 
     // 作業領域を渡す（なくてもよい。そのときは alloc が nullptr を返す）。init() の後で呼ぶ。
-    void set_work(unsigned char* buf, uint32_t cap) noexcept { work_.set(buf, cap); }
+    void set_work(unsigned char* buf, uint32_t cap) { work_.set(buf, cap); }
 
     // ================= パルス ISR =================
     // 周期ごとに1回。差し替えの要求があれば、まずそれを済ませてから1周期進める。
-    void isr_step() noexcept {
+    void isr_step() {
         const PulseSequence* p = switch_seq_;
         if (p != nullptr) {
             switch_seq_ = nullptr;
@@ -369,7 +407,7 @@ public:
 
     // ================= メインループ =================
     // 計画のもとにする状態を読む。返す値は post_immediate() に渡す。
-    uint32_t snapshot(AxisState& s) const noexcept {
+    uint32_t snapshot(AxisState& s) const {
         const uint32_t key = pulse_irq_save();
         s = state_;
         const uint32_t t = tick_;
@@ -385,7 +423,7 @@ public:
     // 列が nullptr や空のとき、箱に入らないものがあるとき（oversize() が true）も false。
     // この2つは、やり直しても成功しない。
     // 切り替え待ちの列があっても、上書きする（後に渡した方が勝つ）。
-    bool post_immediate(const PulseSequence* seq, uint32_t tick) noexcept {
+    bool post_immediate(const PulseSequence* seq, uint32_t tick) {
         oversize_ = false;
         if (seq == nullptr || seq->count == 0) return false;
         if (!all_fit(seq)) return false;
@@ -399,7 +437,7 @@ public:
     // seq をこの軸が使っているか（今動いている列か、次の ISR で切り替える列）。
     // false なら、その列（PulsePlan）を書き換えてよい。切り替えた時点で、古い列から作った
     // ジェネレータは捨てられている。
-    bool in_use(const PulseSequence* seq) const noexcept {
+    bool in_use(const PulseSequence* seq) const {
         const uint32_t key = pulse_irq_save();
         const bool     r   = (seq == seq_ || seq == switch_seq_);
         pulse_irq_restore(key);
@@ -407,22 +445,22 @@ public:
     }
 
     // 渡した列を最後まで実行し終えたか（動いているものも、作り残しもない）
-    bool finished() const noexcept {
+    bool finished() const {
         return switch_seq_ == nullptr && cur_ == nullptr && (seq_ == nullptr || next_ >= seq_->count);
     }
 
-    bool             underrun() const noexcept { return underrun_; }
-    bool             oversize() const noexcept { return oversize_; }   // 直前の post_immediate が、箱に入らない列で断られた
-    const PulseWork& work()     const noexcept { return work_; }       // 作業領域（peak() と overflow() を開発中に見る）
+    bool             underrun() const { return underrun_; }
+    bool             oversize() const { return oversize_; }   // 直前の post_immediate が、箱に入らない列で断られた
+    const PulseWork& work()     const { return work_; }       // 作業領域（peak() と overflow() を開発中に見る）
     // 以下は表示用（ISR と同時に読むと途中の値もありうる）
-    const AxisState& state()      const noexcept { return state_; }
-    bool             running()    const noexcept { return cur_ != nullptr; }   // 箱にジェネレータがいる
-    uint32_t         used_bytes() const noexcept { return cur_ != nullptr ? seq_->steps[next_ - 1]->size() : 0; }   // 箱の中のジェネレータの大きさ
-    uint32_t         capacity()   const noexcept { return static_cast<uint32_t>(box_.capacity()); }
+    const AxisState& state()      const { return state_; }
+    bool             running()    const { return cur_ != nullptr; }   // 箱にジェネレータがいる
+    uint32_t         used_bytes() const { return cur_ != nullptr ? seq_->steps[next_ - 1]->size() : 0; }   // 箱の中のジェネレータの大きさ
+    uint32_t         capacity()   const { return static_cast<uint32_t>(box_.capacity()); }
 
 private:
     // 列の中に、この軸の箱より大きいものがないか（あれば一生入らない）
-    bool all_fit(const PulseSequence* seq) noexcept {
+    bool all_fit(const PulseSequence* seq) {
         for (uint32_t i = 0; i < seq->count; ++i) {
             if (seq->steps[i]->size() > box_.capacity()) {   // 箱の先頭は8バイト境界なので、大きさだけで決まる
                 oversize_ = true;
@@ -436,7 +474,7 @@ private:
     // ---- ISR：1周期進める ----
     // 今のジェネレータが終わったら、同じ周期の中で列の次を箱に作って続ける。
     // 作るのは1周期に1個まで（ISR の時間の上限を守るため）。
-    void run() noexcept {
+    void run() {
         bool built = false;
         for (;;) {
             if (cur_ == nullptr) {
@@ -503,7 +541,7 @@ struct PulsePool {
 
     // 起動時に1回。バイト列を n 軸で等分し、各軸の箱にする。1軸あたりのバイト数（箱の大きさ）を返す。
     // period_ticks は ISR の周期を pulse_now() の単位で（実機: CPU のクロック / 1000 で 1ms）。
-    uint32_t init(uint32_t n, uint32_t period_ticks, uint32_t warn_percent = 50) noexcept {
+    uint32_t init(uint32_t n, uint32_t period_ticks, uint32_t warn_percent = 50) {
         if (n == 0 || n > kMaxAxes) return 0;
         const uint32_t per = pulse_align_down(kBytes / n);
         if (per == 0) return 0;
@@ -520,7 +558,7 @@ struct PulsePool {
 
     // ISR：全軸を1周期進める（必要なら切り替え、終わったら次を作る）。この後でパルスの出力を書く。
     // かかった時間を記録する。
-    void step_all() noexcept {
+    void step_all() {
         const uint32_t start = pulse_now();
         for (uint32_t i = 0; i < axis_count; ++i) axes[i].isr_step();
         last_time = pulse_now() - start;
@@ -529,11 +567,11 @@ struct PulsePool {
         if (last_time > period)   ++over_count;
     }
 
-    bool near_limit() const noexcept { return near_count != 0; }   // 開発中に見る
+    bool near_limit() const { return near_count != 0; }   // 開発中に見る
 
     // 各軸の作業領域を、buf（size バイト、8バイト境界）を軸数で等分して渡す。init() の後で呼ぶ。
     // buf はどのメモリに置いてもよい（速さが要るなら TCM、大きさが要るなら SYSTEM_RAM）。
-    uint32_t set_work(unsigned char* buf, uint32_t size) noexcept {
+    uint32_t set_work(unsigned char* buf, uint32_t size) {
         work_         = buf;
         work_per_axis = pulse_align_down(size / axis_count);
         for (uint32_t i = 0; i < axis_count; ++i) axes[i].set_work(work_ + i * work_per_axis, work_per_axis);
@@ -541,7 +579,7 @@ struct PulsePool {
     }
     uint32_t work_per_axis;
 
-    void clear_time() noexcept {
+    void clear_time() {
         last_time = 0; max_time = 0; near_count = 0; over_count = 0;
     }
 
@@ -550,7 +588,7 @@ struct PulsePool {
     // 次を作る周期（全軸で1個ずつ構築）が、いちばん重い周期になる。
     // heavy には、いちばん重いジェネレータを2個以上並べた列を渡す（最大 1000 周期まで動かす）。
     // 測った後は、全軸を init し直し、時間の記録も消す。戻り値を warn と比べて判断する。
-    uint32_t measure_worst_case(const PulseSequence* heavy) noexcept {
+    uint32_t measure_worst_case(const PulseSequence* heavy) {
         for (uint32_t i = 0; i < axis_count; ++i) {
             AxisState s;
             axes[i].post_immediate(heavy, axes[i].snapshot(s));
@@ -565,11 +603,11 @@ struct PulsePool {
     }
 
 private:
-    void init_axes() noexcept {
+    void init_axes() {
         for (uint32_t i = 0; i < axis_count; ++i) axes[i].init(&bytes[i * bytes_per_axis], bytes_per_axis);
     }
 
-    bool all_finished() const noexcept {
+    bool all_finished() const {
         for (uint32_t i = 0; i < axis_count; ++i) {
             if (!axes[i].finished()) return false;
         }

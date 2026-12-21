@@ -10,6 +10,7 @@
 //     [追加] capacity()、can_create<T>()（作る前に入るかを調べる）、data()（次に書き込める位置）
 //     [変更] ループの int を std::size_t に（符号の比較の警告を消すため。動きは同じ）
 //     [変更] buf_ と cap_ に既定値（既存のコンストラクタはこれまでどおり設定する）
+//     [変更] 配列を渡すコンストラクタの本体を空に（C++11 で通すため。ptr_ は既定値で 0 になる）
 //   _Assert は元のまま、プロジェクトのものを使う（このファイルでは定義しない）。
 //   バッファの先頭は、入れる型のアライメント（8 バイトなど）にそろえておくこと。
 
@@ -22,18 +23,18 @@ template <class Base, std::size_t N>
 class container {
 public:
     // バッファは配列そのものを渡す（サイズは自動で決まる）
+    // [変更] 本体を空にした（C++11 の constexpr コンストラクタは本体に文を書けない）。
+    //        ptr_ は宣言の既定値 {} で、すべて 0 になる（元の for 文と同じ）
     template <std::size_t M>
-    constexpr explicit container(unsigned char (&buf)[M]) : buf_(buf), cap_(M) {
-		for(std::size_t i=0 ; i < N ; ++i)	{	ptr_[i]=0;	}	//すべて0を保証する。
-	}
+    constexpr explicit container(unsigned char (&buf)[M]) : buf_(buf), cap_(M) {}
 
 	// [追加] 先頭とバイト数で渡す
-    container(unsigned char* buf, std::size_t cap) noexcept { init(buf, cap); }
+    container(unsigned char* buf, std::size_t cap) { init(buf, cap); }
 	// [追加] バッファは後で init() で渡す
     container() = default;
 
 	// [追加] バッファを渡し直す。中身は空になる（デストラクタは呼ばない。clear() を先に呼ぶこと）
-    void init(unsigned char* buf, std::size_t cap) noexcept {
+    void init(unsigned char* buf, std::size_t cap) {
         buf_  = buf;
         cap_  = cap;
         used_ = 0;
@@ -66,7 +67,7 @@ public:
 
 	// [追加] 今の空きに T が入るか（create() の前に調べる用）
     template <class T>
-    bool can_create() const noexcept {
+    bool can_create() const {
         const std::size_t off = (used_ + alignof(T) - 1) & ~(alignof(T) - 1);
         return off + sizeof(T) <= cap_;
     }

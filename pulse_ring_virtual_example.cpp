@@ -15,7 +15,7 @@
 //        ジェネレータ（RefTableGen）、作業領域に表を計算するジェネレータ（ProfileGen）
 //  動き始めも、差し替えも、非常停止も、すべて snapshot() → post_immediate() の同じ手順
 //  その後: 命令を受けてから PulsePlan に列を組み立てて切り替える（軸0）
-//          1周期で終わるジェネレータを並べても途切れない（軸1）
+//          1周期で終わるジェネレータを並べても途切れない（軸1。add_args で引数から作る）
 #include "pulse_ring_virtual.hpp"   // 比較用：PulseStep を仮想関数にした版
 #include <cstdio>
 #include <cstdlib>
@@ -43,10 +43,14 @@ public:
         int32_t  accel;        // 1周期あたりの速度変化の上限
         uint32_t cycles;       // この区間の長さ（周期数）
     };
-    explicit RampGen(const Params& p) noexcept : p_(p), left_(p.cycles) {}
+    explicit RampGen(const Params& p) : p_(p), left_(p.cycles) {}
+    // 引数を並べて作るコンストラクタ（add_args<RampGen>(...) で使う）
+    RampGen(int32_t target_vel, int32_t accel, uint32_t cycles) : left_(cycles) {
+        p_.target_vel = target_vel; p_.accel = accel; p_.cycles = cycles;
+    }
 
-    void begin(const AxisState&, PulseWork&) noexcept override {}
-    bool step(AxisState& s) noexcept override {
+    void begin(const AxisState&, PulseWork&) override {}
+    bool step(AxisState& s) override {
         if (left_ == 0) return false;
         --left_;
         s.vel = approach(s.vel, p_.target_vel, p_.accel);
@@ -68,10 +72,10 @@ public:
         int32_t  vel[32];
         uint32_t count;
     };
-    explicit TableGen(const Params& p) noexcept : p_(p), i_(0) {}
+    explicit TableGen(const Params& p) : p_(p), i_(0) {}
 
-    void begin(const AxisState&, PulseWork&) noexcept override {}
-    bool step(AxisState& s) noexcept override {
+    void begin(const AxisState&, PulseWork&) override {}
+    bool step(AxisState& s) override {
         if (i_ >= p_.count) return false;
         s.vel = p_.vel[i_++];
         s.pos += s.vel;
@@ -91,10 +95,10 @@ public:
         const int32_t* vel;     // 表の先頭（好きなメモリに置いてよい）
         uint32_t       count;
     };
-    explicit RefTableGen(const Params& p) noexcept : p_(p), i_(0) {}
+    explicit RefTableGen(const Params& p) : p_(p), i_(0) {}
 
-    void begin(const AxisState&, PulseWork&) noexcept override {}
-    bool step(AxisState& s) noexcept override {
+    void begin(const AxisState&, PulseWork&) override {}
+    bool step(AxisState& s) override {
         if (i_ >= p_.count) return false;
         s.vel = p_.vel[i_++];
         s.pos += s.vel;
@@ -115,15 +119,15 @@ public:
         int32_t  accel;
         uint32_t cycles;
     };
-    explicit ProfileGen(const Params& p) noexcept : p_(p), table_(nullptr), i_(0) {}
+    explicit ProfileGen(const Params& p) : p_(p), table_(nullptr), i_(0) {}
 
-    void begin(const AxisState& s, PulseWork& work) noexcept override {
+    void begin(const AxisState& s, PulseWork& work) override {
         table_ = work.alloc_array<int32_t>(p_.cycles);   // 足りなければ nullptr（すぐ終わる）
         if (table_ == nullptr) return;
         int32_t v = s.vel;
         for (uint32_t k = 0; k < p_.cycles; ++k) table_[k] = v = approach(v, p_.target_vel, p_.accel);
     }
-    bool step(AxisState& s) noexcept override {
+    bool step(AxisState& s) override {
         if (table_ == nullptr || i_ >= p_.cycles) return false;
         s.vel = table_[i_++];
         s.pos += s.vel;
@@ -383,8 +387,7 @@ int main() {
         const uint32_t t = ax1.snapshot(s);
         plan->clear();
         for (int32_t v : kVel) {
-            const RampGen::Params one = { v, 1, 1 };   // 1周期だけ
-            plan->add<RampGen>(one);
+            check(plan->add_args<RampGen>(v, 1, 1u), "add_args: built from constructor arguments");   // 1周期だけ
         }
         check(ax1.post_immediate(plan->sequence(), t), "post the one-cycle sequence");
         for (int32_t v : kVel) {

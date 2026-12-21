@@ -49,9 +49,9 @@ struct PulseGeneratorSet {
 
 // Both buffers live in system memory (required by the pulse hardware).
 // alignas ensures placement new is well-defined.
-static alignas(PulseGeneratorSet) unsigned char pgen_raw_a[sizeof(PulseGeneratorSet)]
+alignas(PulseGeneratorSet) static unsigned char pgen_raw_a[sizeof(PulseGeneratorSet)]
     __attribute__((section(".sysram")));
-static alignas(PulseGeneratorSet) unsigned char pgen_raw_b[sizeof(PulseGeneratorSet)]
+alignas(PulseGeneratorSet) static unsigned char pgen_raw_b[sizeof(PulseGeneratorSet)]
     __attribute__((section(".sysram")));
 
 // Construct both objects before handing memory to the double buffer.
