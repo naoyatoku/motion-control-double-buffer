@@ -8,6 +8,7 @@
 //     [追加] バッファを「先頭とバイト数」で渡す init() と、そのためのコンストラクタ、既定コンストラクタ
 //            （プールの一部を渡すときや、コンストラクタが走らない NOLOAD に置くとき用）
 //     [追加] capacity()、can_create<T>()（作る前に入るかを調べる）、data()（次に書き込める位置）
+//     [追加] emplace_back<T>()（番号を指定せずに最後の要素の次に作る）、back()（最後の要素）
 //     [変更] ループの int を std::size_t に（符号の比較の警告を消すため。動きは同じ）
 //     [変更] buf_ と cap_ に既定値（既存のコンストラクタはこれまでどおり設定する）
 //     [変更] 配列を渡すコンストラクタの本体を空に（C++11 で通すため。ptr_ は既定値で 0 になる）
@@ -65,6 +66,14 @@ public:
         return *p;
     }
 
+	// [追加] 番号を指定せずに、最後の要素の次に作る（途中の空き番号は埋めない）
+    template <class T, class... Args>
+    T& emplace_back(Args&&... args) {
+        const std::size_t n = end_index();
+		_Assert( n < N , "disco::container : emplace_back() : full ");
+        return create<T>(n, std::forward<Args>(args)...);
+    }
+
 	// [追加] 今の空きに T が入るか（create() の前に調べる用）
     template <class T>
     bool can_create() const {
@@ -83,6 +92,17 @@ public:
 		_Assert(ptr_[i] != 0 , "disco::container : ptr_[%d] is not exist" , i);
 		return *ptr_[i];
 	}
+	// [追加] 最後の要素（番号が一番大きいもの）。1個もないときは _Assert で止まる
+    Base& back() {
+        const std::size_t n = end_index();
+		_Assert( n > 0 , "disco::container : back() : empty ");
+        return *ptr_[n - 1];
+    }
+    const Base& back() const {
+        const std::size_t n = end_index();
+		_Assert( n > 0 , "disco::container : back() : empty ");
+        return *ptr_[n - 1];
+    }
 	const Base* ptr(int i)const{	return ptr_[i];	}
     static constexpr std::size_t size() { return N; }
     std::size_t used() const { return used_; }   // 容量チューニング用
@@ -129,6 +149,13 @@ public:
     }
 
 private:
+	// [追加] 最後の要素の次の番号（1個もなければ 0）
+    std::size_t end_index() const {
+        std::size_t n = N;
+        while (n > 0 && ptr_[n - 1] == 0) { --n; }
+        return n;
+    }
+
     unsigned char* buf_ = nullptr;   // [変更] 既定値を足した（init() 前に使われても分かるように）
     std::size_t    cap_ = 0;
     std::size_t    used_ = 0;
