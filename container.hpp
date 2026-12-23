@@ -70,9 +70,9 @@ public:
 	// [追加] 番号を指定せずに、最後の要素の次に作る（途中の空き番号は埋めない）
     template <class T, class... Args>
     T& emplace_back(Args&&... args) {
-        const std::size_t n = static_cast<std::size_t>(end_index() + 1);
-		_Assert( n < N , "disco::container : emplace_back() : full ");
-        return create<T>(n, std::forward<Args>(args)...);
+        int idx = end_index();
+		_Assert( idx + 1 < (int)N , "disco::container : emplace_back() : full ");
+        return create<T>(idx + 1, std::forward<Args>(args)...);
     }
 
 	// [追加] 今の空きに T が入るか（create() の前に調べる用）
@@ -95,9 +95,10 @@ public:
 	}
 	// [追加] 最後の要素の番号（1個もなければ -1）
     int end_index() const {
-        int i = static_cast<int>(N) - 1;
-        while (i >= 0 && ptr_[i] == 0) { --i; }
-        return i;
+        for (int i = (int)N - 1; i >= 0; --i) {
+            if (ptr_[i] != 0) { return i; }
+        }
+        return -1;
     }
 	// [追加] 最後の要素（番号が一番大きいもの）。1個もないときは _Assert で止まる
     Base& back() {
