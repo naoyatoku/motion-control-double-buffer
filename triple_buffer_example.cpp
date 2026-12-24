@@ -1,6 +1,6 @@
 // SwapBuffer<T, 3>（トリプルバッファ）のサンプル兼テスト（PC で動く。割り込みは関数呼び出しで真似る）。
 //
-//   main と緊急の割り込みが、それぞれ自分のコンテナに列を組み立て、commit() で active にする。
+//   main と緊急の割り込みが、それぞれ Writer で自分のコンテナに列を組み立て、commit() で active にする。
 //   パルス ISR は active() の列だけを読み、アリーナに1つずつ作って動かす。
 //
 //   g++ -std=c++11 -Wall -Wextra -pedantic-errors triple_buffer_example.cpp -o tbe && ./tbe
@@ -45,21 +45,29 @@ public:
     }
 
     // -- main 側 --
-    uint32_t alarm_count() const { return alarm_count_; }   // 計画を始める前に控える
-    Steps& main_steps() { return cleared(MAIN); }
-    // main_steps() で組み立てた列を動かす。計画を始めてから緊急があれば、列を捨てて false
-    bool commit_main(uint32_t count_at_start) {
-        const uint32_t irq = pulse_irq_save();   // 調べてから commit するまでの間に緊急を入れない
-        const bool ok = !alarm_ && count_at_start == alarm_count_;
-        if (ok) {
-            buf_.commit(MAIN);
-            switched_ = true;
-        } else {
-            buf_.release(MAIN);
+    // main が列を組み立てて渡す。現在の位置や速度を読む前に作ること
+    // （作ったときから緊急の回数を見張り、途中で緊急があれば commit() を断る）。
+    class MainWriter {
+    public:
+        explicit MainWriter(Axis& ax) : ax_(ax), alarm_count_(ax.alarm_count_), w_(ax.buf_, MAIN) { w_->clear(); }
+        StepsBuffer::Writer& operator->() { return w_; }
+
+        // 組み立てた列を動かす。作ってから緊急があれば false（列は自動で捨てられる。やり直さないこと）
+        bool commit() {
+            const uint32_t irq = pulse_irq_save();   // 調べてから commit するまでの間に緊急を入れない
+            const bool ok = !ax_.alarm_ && alarm_count_ == ax_.alarm_count_;
+            if (ok) {
+                w_.commit();
+                ax_.switched_ = true;
+            }
+            pulse_irq_restore(irq);
+            return ok;
         }
-        pulse_irq_restore(irq);
-        return ok;
-    }
+    private:
+        Axis&               ax_;
+        uint32_t            alarm_count_;
+        StepsBuffer::Writer w_;
+    };
     // 緊急を解除する。緊急の列が終わるまでは false。解除しただけでは何も動かない
     bool reset_alarm() {
         const uint32_t irq = pulse_irq_save();
@@ -70,13 +78,20 @@ public:
     }
 
     // -- 緊急の割り込み側（パルス ISR と同じ優先度） --
-    Steps& alarm_steps() { return cleared(ALARM); }
-    void commit_alarm() {
-        alarm_ = true;
-        alarm_count_ = alarm_count_ + 1;
-        buf_.commit(ALARM);
-        switched_ = true;
-    }
+    class AlarmWriter {
+    public:
+        explicit AlarmWriter(Axis& ax) : ax_(ax), w_(ax.buf_, ALARM) { w_->clear(); }
+        StepsBuffer::Writer& operator->() { return w_; }
+        void commit() {
+            ax_.alarm_ = true;
+            ax_.alarm_count_ = ax_.alarm_count_ + 1;
+            w_.commit();
+            ax_.switched_ = true;
+        }
+    private:
+        Axis&               ax_;
+        StepsBuffer::Writer w_;
+    };
 
     // -- パルス ISR --
     void isr_step() {
@@ -111,12 +126,6 @@ public:
     bool finished() const { return !switched_ && cur_ == nullptr && next_ > buf_.active()->last_index(); }
 
 private:
-    Steps& cleared(std::size_t w) {
-        Steps& s = *buf_.acquire(w);   // 占有。commit か release まで、ほかの人は取れない
-        s.clear();
-        return s;
-    }
-
     alignas(8) unsigned char raw_[3][256];
     Steps       a_, b_, c_;
     StepsBuffer buf_;
@@ -141,22 +150,21 @@ static void check(bool ok, const char* what) {
 
 // 緊急の割り込み：0 まで減速し、-2 で退避して止まる。普通のジェネレータだけで組む
 static void alarm_isr(Axis& ax) {
-    Steps& s = ax.alarm_steps();
-    s.emplace_back<RampStep>(0, 1, 5u);
-    s.emplace_back<RampStep>(-2, 1, 4u);
-    s.emplace_back<RampStep>(0, 1, 2u);
-    ax.commit_alarm();
+    Axis::AlarmWriter w(ax);
+    w->emplace_back<RampStep>(0, 1, 5u);
+    w->emplace_back<RampStep>(-2, 1, 4u);
+    w->emplace_back<RampStep>(0, 1, 2u);
+    w.commit();
 }
 
 // main：速度5で8区間走る列を組み立てる。irq_at 個目を作る前に緊急の割り込みを入れる（-1 なら入れない）
 static bool main_command(Axis& ax, int irq_at) {
-    const uint32_t no = ax.alarm_count();
-    Steps& s = ax.main_steps();
+    Axis::MainWriter w(ax);
     for (int i = 0; i <= 8; ++i) {
         if (i == irq_at) { alarm_isr(ax); ax.isr_step(); }
-        if (i < 8) s.emplace_back<RampStep>(5, 1, 10u);
+        if (i < 8) w->emplace_back<RampStep>(5, 1, 10u);
     }
-    return ax.commit_main(no);
+    return w.commit();
 }
 
 // 退避が最後まで正しく動くか。already は、もう動かした周期数
@@ -181,14 +189,25 @@ int main() {
         check(!ax.reset_alarm(), "no reset while retreating");
         check_retreat(ax, 1);
 
-        const int32_t pos = ax.state().pos;
-        const uint32_t old = ax.alarm_count() - 1;                 // 緊急の前に控えた番号
+        int32_t pos = ax.state().pos;
         check(!main_command(ax, -1), "refused until the alarm is reset");
         check(ax.reset_alarm(), "reset after the retreat");
         for (int i = 0; i < 20; ++i) ax.isr_step();
         check(ax.state().pos == pos, "reset alone moves nothing");
-        ax.main_steps().emplace_back<RampStep>(5, 1, 10u);
-        check(!ax.commit_main(old), "a plan from before the alarm is refused even after the reset");
+
+        {   // 計画中に緊急が入り、退避も解除も終わった後で渡しても、古い計画なので断られる
+            Axis::MainWriter w(ax);
+            w->emplace_back<RampStep>(5, 1, 10u);
+            alarm_isr(ax);
+            for (int i = 0; i < 20; ++i) ax.isr_step();
+            check(ax.reset_alarm(), "second alarm reset");
+            pos = ax.state().pos;
+            check(!w.commit(), "a plan from before the alarm is refused even after the reset");
+        }
+        {   // commit() せずにやめたら、何も動かない
+            Axis::MainWriter w(ax);
+            w->emplace_back<RampStep>(5, 1, 10u);
+        }
         for (int i = 0; i < 20; ++i) ax.isr_step();
         check(ax.state().pos == pos, "still not moving");
 

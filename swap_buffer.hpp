@@ -24,14 +24,20 @@
 //
 //   N = 2 : ダブル（書き手1人）    N = 3 : トリプル（書き手2人）
 //
-// 使い方: 占有してから書き、commit か release で手放す。
-//   T* s = buf.acquire(1);   // 占有。誰かが占有中なら _Assert で止まる
-//   ... s に組み立てる（前の中身が残っているので、まず消す） ...
-//   buf.commit(1);           // active にして手放す。やめるときは buf.release(1);
+// 使い方: 書くときは Writer を作る。
+//   {
+//       SwapBuffer<Steps, 3>::Writer w(buf, 1);   // 1番の面を占有。誰かが占有中なら _Assert で止まる
+//       w->clear();                               // 前の中身が残っているので、まず消す
+//       w->emplace_back<...>(...);
+//       if (やめる) return;                       // commit しなければ、自動で手放すだけ。何も変わらない
+//       w.commit();                               // active にして、その場で手放す
+//   }
 //
 // 決まり:
-//   ・commit / release の後は、acquire で受け取ったポインタを使わない（面が入れ替わっている）。
-//   ・acquire も commit も、割り込み禁止は要らない。
+//   ・面には、いつも w-> で触る。面のポインタや参照は取り出せないようにしてある。
+//     commit() の後に w-> で触ると _Assert で止まる。
+//   ・Writer には必ず名前を付ける（名前がないと、その行ですぐ手放してしまう）。
+//   ・組み立ても commit() も、割り込み禁止は要らない。
 //     ただし「緊急中なら commit しない」のように、調べてから commit するなら、その全体を割り込み禁止にする。
 //   ・書き手の割り込みは、active() を読む ISR と同じ優先度にする（読んでいる途中に割り込まない）。
 //   ・commit は最後に呼んだ人が勝つ。優先順位は使う側で決める（triple_buffer_example.cpp）。
@@ -46,6 +52,7 @@ public:
         static_assert(sizeof...(P) == N, "pass exactly N buffers");
         T* const list[N] = {bufs...};
         for (std::size_t i = 0; i < N; ++i) {
+            _Assert( list[i] != nullptr , "SwapBuffer : buffer %d is null" , (int)i);
             bufs_[i].store(list[i], std::memory_order_relaxed);
             busy_[i].store(false, std::memory_order_relaxed);
         }
@@ -54,30 +61,34 @@ public:
     // ISR が読む面。1周期に1回だけ呼び、その周期の間は同じポインタを使う。
     T* active() const { return bufs_[0].load(std::memory_order_acquire); }
 
-    // i番の面を占有して、書き込み先を返す。
-    // すでに占有されていたら、書いている途中に別の誰かが同じ面を使おうとしている。
-    T* acquire(std::size_t i) {
-        _Assert( i >= 1 && i < N , "SwapBuffer : acquire(%d) : bad number" , (int)i);
-        const bool was_busy = busy_[i].exchange(true, std::memory_order_acquire);
-        _Assert( !was_busy , "SwapBuffer : acquire(%d) : already in use" , (int)i);
-        (void)was_busy;
-        return face(i);
-    }
+    // i番の面を占有して書くためのもの。作ると占有し、commit() するか、なくなるときに手放す。
+    class Writer {
+    public:
+        Writer(SwapBuffer& buf, std::size_t i) : buf_(buf), i_(i), p_(buf.acquire(i)) {}
+        ~Writer() { if (p_ != nullptr) buf_.unlock(i_); }   // commit していなければ、捨てて手放す
 
-    // 占有した i番の面を active にして、手放す。
-    void commit(std::size_t i) {
-        _Assert( i >= 1 && i < N , "SwapBuffer : commit(%d) : bad number" , (int)i);
-        _Assert( busy_[i].load() , "SwapBuffer : commit(%d) : not acquired" , (int)i);
-        swap(i);
-        busy_[i].store(false, std::memory_order_release);
-    }
+        // 占有した面に触る
+        T* operator->() const {
+            _Assert( p_ != nullptr , "SwapBuffer : Writer(%d) used after commit" , (int)i_);
+            return p_;
+        }
 
-    // active にせずに手放す（組み立てたものは捨てる）。
-    void release(std::size_t i) {
-        _Assert( i >= 1 && i < N , "SwapBuffer : release(%d) : bad number" , (int)i);
-        _Assert( busy_[i].load() , "SwapBuffer : release(%d) : not acquired" , (int)i);
-        busy_[i].store(false, std::memory_order_release);
-    }
+        // 占有した面を active にして、手放す。この後 Writer は空になる。
+        void commit() {
+            _Assert( p_ != nullptr , "SwapBuffer : Writer(%d) committed twice" , (int)i_);
+            p_ = nullptr;
+            buf_.swap(i_);
+            buf_.unlock(i_);
+        }
+
+    private:
+        Writer(const Writer&) = delete;
+        Writer& operator=(const Writer&) = delete;
+
+        SwapBuffer& buf_;
+        std::size_t i_;
+        T*          p_;   // 占有している面。手放したら nullptr
+    };
 
 protected:
     T* face(std::size_t i) const { return bufs_[i].load(std::memory_order_relaxed); }
@@ -89,6 +100,15 @@ protected:
     }
 
 private:
+    T* acquire(std::size_t i) {
+        _Assert( i >= 1 && i < N , "SwapBuffer : bad writer number %d" , (int)i);
+        const bool was_busy = busy_[i].exchange(true, std::memory_order_acquire);
+        _Assert( !was_busy , "SwapBuffer : buffer %d is already in use" , (int)i);   // 書いている途中に、別の誰かが来た
+        (void)was_busy;
+        return face(i);
+    }
+    void unlock(std::size_t i) { busy_[i].store(false, std::memory_order_release); }
+
     std::atomic<T*>   bufs_[N];
     std::atomic<bool> busy_[N];   // 占有中か（0番は使わない）
 };
