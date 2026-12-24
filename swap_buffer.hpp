@@ -62,12 +62,10 @@ public:
     T* active() const { return bufs_[0].load(std::memory_order_acquire); }
 
     // i番の面を占有して書くためのもの。作ると占有し、commit() するか、なくなるときに手放す。
+    // 受け持つのは排他だけ。commit してよいかは、バッファ側の do_commit() が決める。
     class Writer {
     public:
         Writer(SwapBuffer& buf, std::size_t i) : buf_(buf), i_(i), p_(buf.acquire(i)) {}
-        // 派生クラス（PrioritySwapBuffer など）を渡したらコンパイルエラー。派生クラスの Writer を使うこと
-        template <class Derived>
-        Writer(Derived&, std::size_t) = delete;
         ~Writer() { if (p_ != nullptr) buf_.unlock(i_); }   // commit していなければ、捨てて手放す
 
         // 占有した面に触る
@@ -77,11 +75,13 @@ public:
         }
 
         // 占有した面を active にして、手放す。この後 Writer は空になる。
-        void commit() {
+        // バッファに断られたら false（active は変わらない。面は Writer がなくなるときに手放す）。
+        bool commit() {
             _Assert( p_ != nullptr , "SwapBuffer : Writer(%d) committed twice" , (int)i_);
+            if (!buf_.do_commit(i_)) return false;
             p_ = nullptr;
-            buf_.swap(i_);
             buf_.unlock(i_);
+            return true;
         }
 
     private:
@@ -94,6 +94,12 @@ public:
     };
 
 protected:
+    // i番の面を active にする。条件を付けたい派生クラスは、これを上書きする（断るなら false）。
+    virtual bool do_commit(std::size_t i) {
+        swap(i);
+        return true;
+    }
+
     bool busy(std::size_t i) const { return busy_[i].load(std::memory_order_relaxed); }   // 占有中か
     T* face(std::size_t i) const { return bufs_[i].load(std::memory_order_relaxed); }
 

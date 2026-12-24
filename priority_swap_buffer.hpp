@@ -43,31 +43,18 @@ public:
         level_ = 0;
     }
 
-    // 書くときは必ずこれを使う。基底の SwapBuffer::Writer にこのバッファを渡すと、コンパイルエラーになる
-    // （SwapBuffer& に変えてから渡すと防げないので、しないこと）
-    class Writer {
-    public:
-        Writer(PrioritySwapBuffer& buf, std::size_t i) : buf_(buf), i_(i), w_(static_cast<Base&>(buf), i) {}
-
-        T* operator->() const { return w_.operator->(); }
-
-        // 組み立てたものを active にする。断られたら false（active は変わらない）
-        bool commit() {
-            const uint32_t irq = pulse_irq_save();   // 調べてから交換するまでの間に、強い人を入れない
-            const bool ok = i_ >= buf_.level_;
-            if (ok) {
-                w_.commit();
-                buf_.level_ = i_;
-            }
-            pulse_irq_restore(irq);
-            return ok;
+protected:
+    // Writer::commit() から呼ばれる。今の active を自分より強い人が出していたら断る
+    bool do_commit(std::size_t i) override {
+        const uint32_t irq = pulse_irq_save();   // 調べてから交換するまでの間に、強い人を入れない
+        const bool ok = i >= level_;
+        if (ok) {
+            Base::swap(i);
+            level_ = i;
         }
-
-    private:
-        PrioritySwapBuffer&   buf_;
-        std::size_t           i_;
-        typename Base::Writer w_;   // 占有と解放は SwapBuffer の Writer がする
-    };
+        pulse_irq_restore(irq);
+        return ok;
+    }
 
 private:
     volatile std::size_t level_;
