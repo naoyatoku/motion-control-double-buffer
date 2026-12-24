@@ -91,6 +91,7 @@ public:
     };
 
 protected:
+    bool busy(std::size_t i) const { return busy_[i].load(std::memory_order_relaxed); }   // 占有中か
     T* face(std::size_t i) const { return bufs_[i].load(std::memory_order_relaxed); }
 
     // 0番と i番を交換する。0番の出し入れは exchange で1回に行うので、途中で割り込まれても壊れない。

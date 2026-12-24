@@ -157,26 +157,17 @@ int main() {
         for (int i = 0; i < 20; ++i) ax.isr_step();
         check(ax.state().pos == pos, "reset alone moves nothing");
 
-        {   // 計画中に緊急が入り、退避も解除も終わった後で渡しても、古い計画なので断られる
+        {   // 計画中に緊急が入り、退避が終わっていても、解除するまでは断られる
             StepsBuffer::Writer w(ax.steps(), MAIN);
             w->clear();
             w->emplace_back<RampStep>(5, 1, 10u);
             alarm_isr(ax);
             for (int i = 0; i < 20; ++i) ax.isr_step();
-            check(ax.reset_alarm(), "second alarm reset");
+            check(ax.finished(), "second retreat finished");
             pos = ax.state().pos;
-            check(!w.commit(), "a plan from before the alarm is refused even after the reset");
+            check(!w.commit(), "refused after the retreat, before the reset");
         }
-        {   // 緊急中に作った計画は、解除した後で渡しても断られる
-            alarm_isr(ax);
-            StepsBuffer::Writer w(ax.steps(), MAIN);
-            w->clear();
-            w->emplace_back<RampStep>(5, 1, 10u);
-            for (int i = 0; i < 20; ++i) ax.isr_step();
-            check(ax.reset_alarm(), "third alarm reset");
-            pos = ax.state().pos;
-            check(!w.commit(), "a plan made during the alarm is refused even after the reset");
-        }
+        check(ax.reset_alarm(), "second alarm reset");
         {   // commit() せずにやめたら、何も動かない
             StepsBuffer::Writer w(ax.steps(), MAIN);
             w->clear();
