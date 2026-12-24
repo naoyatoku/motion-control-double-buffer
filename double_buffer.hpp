@@ -48,7 +48,7 @@
 //   db.spare()->~PulseGeneratorSet();
 
 template <typename T>
-class DoubleBuffer : public SwapBuffer<T, 2> {
+class DoubleBuffer : private SwapBuffer<T, 2> {
     typedef SwapBuffer<T, 2> Base;
 public:
     DoubleBuffer(T* buf_a, T* buf_b) noexcept : Base(buf_a, buf_b) {}
@@ -58,9 +58,9 @@ public:
     T* active() const noexcept { return Base::active(); }
 
     // Main-loop side: returns the buffer that is not currently active.
-    T* spare() const noexcept { return Base::work(1); }
+    T* spare() const noexcept { return Base::face(1); }
 
     // Main-loop side: atomically makes the spare buffer the active one.
     // All writes to spare() must be complete before this call.
-    void commit() noexcept { Base::commit(1); }
+    void commit() noexcept { Base::swap(1); }
 };

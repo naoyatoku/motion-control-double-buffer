@@ -47,13 +47,15 @@ public:
     // -- main 側 --
     uint32_t alarm_count() const { return alarm_count_; }   // 計画を始める前に控える
     Steps& main_steps() { return cleared(MAIN); }
-    // 組み立てた列を動かす。計画を始めてから緊急があれば、何もせず false（計画は捨てること）
+    // main_steps() で組み立てた列を動かす。計画を始めてから緊急があれば、列を捨てて false
     bool commit_main(uint32_t count_at_start) {
         const uint32_t irq = pulse_irq_save();   // 調べてから commit するまでの間に緊急を入れない
         const bool ok = !alarm_ && count_at_start == alarm_count_;
         if (ok) {
             buf_.commit(MAIN);
             switched_ = true;
+        } else {
+            buf_.release(MAIN);
         }
         pulse_irq_restore(irq);
         return ok;
@@ -78,7 +80,6 @@ public:
 
     // -- パルス ISR --
     void isr_step() {
-        SwapWriter writer(0);     // 読むだけ。work() や commit() を呼ぶと _Assert で止まる
         if (switched_) {          // 新しい列。今のジェネレータは途中でも捨てる
             switched_ = false;
             next_ = 0;
@@ -111,7 +112,7 @@ public:
 
 private:
     Steps& cleared(std::size_t w) {
-        Steps& s = *buf_.work(w);   // commit のたびに面が入れ替わるので、毎回取り直す
+        Steps& s = *buf_.acquire(w);   // 占有。commit か release まで、ほかの人は取れない
         s.clear();
         return s;
     }
@@ -140,7 +141,6 @@ static void check(bool ok, const char* what) {
 
 // 緊急の割り込み：0 まで減速し、-2 で退避して止まる。普通のジェネレータだけで組む
 static void alarm_isr(Axis& ax) {
-    SwapWriter writer(ALARM);   // main の面に触ると _Assert で止まる
     Steps& s = ax.alarm_steps();
     s.emplace_back<RampStep>(0, 1, 5u);
     s.emplace_back<RampStep>(-2, 1, 4u);
@@ -187,6 +187,7 @@ int main() {
         check(ax.reset_alarm(), "reset after the retreat");
         for (int i = 0; i < 20; ++i) ax.isr_step();
         check(ax.state().pos == pos, "reset alone moves nothing");
+        ax.main_steps().emplace_back<RampStep>(5, 1, 10u);
         check(!ax.commit_main(old), "a plan from before the alarm is refused even after the reset");
         for (int i = 0; i < 20; ++i) ax.isr_step();
         check(ax.state().pos == pos, "still not moving");
