@@ -9,7 +9,7 @@
 // calls commit(). The pointer change is an acquire/release pair, so no
 // interrupt masking is needed.
 //
-// Only the main loop may write. If an ISR also writes, use TripleBuffer.
+// Only the main loop may write. If an ISR also writes, use SwapBuffer<T, 3>.
 //
 // Memory placement is entirely the caller's responsibility: allocate both
 // buffers in the desired section (TCM, system RAM, …) and pass them in.
@@ -48,19 +48,19 @@
 //   db.spare()->~PulseGeneratorSet();
 
 template <typename T>
-class DoubleBuffer : public SwapBuffer<T, 1> {
-    typedef SwapBuffer<T, 1> Base;
+class DoubleBuffer : public SwapBuffer<T, 2> {
+    typedef SwapBuffer<T, 2> Base;
 public:
-    DoubleBuffer(T* buf_a, T* buf_b) noexcept : Base(buf_a) { Base::set_work(0, buf_b); }
+    DoubleBuffer(T* buf_a, T* buf_b) noexcept : Base(buf_a, buf_b) {}
 
     // ISR side: call once per cycle, use the returned pointer for the whole
     // cycle. The acquire load pairs with the release store in commit().
     T* active() const noexcept { return Base::active(); }
 
     // Main-loop side: returns the buffer that is not currently active.
-    T* spare() const noexcept { return Base::work(0); }
+    T* spare() const noexcept { return Base::work(1); }
 
     // Main-loop side: atomically makes the spare buffer the active one.
     // All writes to spare() must be complete before this call.
-    void commit() noexcept { Base::swap(0); }
+    void commit() noexcept { Base::commit(1); }
 };

@@ -1,4 +1,4 @@
-// TripleBuffer のサンプル兼テスト（PC で動く。割り込みは関数呼び出しで真似る）。
+// SwapBuffer<T, 3>（トリプルバッファ）のサンプル兼テスト（PC で動く。割り込みは関数呼び出しで真似る）。
 //
 //   main と緊急の割り込みが、それぞれ自分のコンテナに列を組み立て、commit() で active にする。
 //   パルス ISR は active() の列だけを読み、アリーナに1つずつ作って動かす。
@@ -6,12 +6,13 @@
 //   g++ -std=c++11 -Wall -Wextra -pedantic-errors triple_buffer_example.cpp -o tbe && ./tbe
 //   最後に "all passed" が出れば成功。
 #include "pulse_ring_virtual.hpp"
-#include "triple_buffer.hpp"
+#include "swap_buffer.hpp"
 
 #include <cstdio>
 
 typedef container<PulseStep, 8> Steps;   // 列（最大8個）
-typedef TripleBuffer<Steps>     StepsBuffer;
+typedef SwapBuffer<Steps, 3>    StepsBuffer;   // 0番 = active、1番 = main、2番 = 緊急
+enum { MAIN = 1, ALARM = 2 };
 
 // ---- ジェネレータ ----
 // 目標速度まで加減速する
@@ -45,13 +46,13 @@ public:
 
     // -- main 側 --
     uint32_t alarm_count() const { return alarm_count_; }   // 計画を始める前に控える
-    Steps& main_steps() { return cleared(StepsBuffer::MAIN); }
+    Steps& main_steps() { return cleared(MAIN); }
     // 組み立てた列を動かす。計画を始めてから緊急があれば、何もせず false（計画は捨てること）
     bool commit_main(uint32_t count_at_start) {
-        const uint32_t irq = pulse_irq_save();
+        const uint32_t irq = pulse_irq_save();   // 調べてから commit するまでの間に緊急を入れない
         const bool ok = !alarm_ && count_at_start == alarm_count_;
         if (ok) {
-            buf_.commit(StepsBuffer::MAIN);
+            buf_.commit(MAIN);
             switched_ = true;
         }
         pulse_irq_restore(irq);
@@ -67,16 +68,17 @@ public:
     }
 
     // -- 緊急の割り込み側（パルス ISR と同じ優先度） --
-    Steps& alarm_steps() { return cleared(StepsBuffer::ALARM); }
+    Steps& alarm_steps() { return cleared(ALARM); }
     void commit_alarm() {
         alarm_ = true;
         alarm_count_ = alarm_count_ + 1;
-        buf_.commit(StepsBuffer::ALARM);
+        buf_.commit(ALARM);
         switched_ = true;
     }
 
     // -- パルス ISR --
     void isr_step() {
+        SwapWriter writer(0);     // 読むだけ。work() や commit() を呼ぶと _Assert で止まる
         if (switched_) {          // 新しい列。今のジェネレータは途中でも捨てる
             switched_ = false;
             next_ = 0;
@@ -108,7 +110,7 @@ public:
     bool finished() const { return !switched_ && cur_ == nullptr && next_ > buf_.active()->last_index(); }
 
 private:
-    Steps& cleared(StepsBuffer::Writer w) {
+    Steps& cleared(std::size_t w) {
         Steps& s = *buf_.work(w);   // commit のたびに面が入れ替わるので、毎回取り直す
         s.clear();
         return s;
@@ -138,6 +140,7 @@ static void check(bool ok, const char* what) {
 
 // 緊急の割り込み：0 まで減速し、-2 で退避して止まる。普通のジェネレータだけで組む
 static void alarm_isr(Axis& ax) {
+    SwapWriter writer(ALARM);   // main の面に触ると _Assert で止まる
     Steps& s = ax.alarm_steps();
     s.emplace_back<RampStep>(0, 1, 5u);
     s.emplace_back<RampStep>(-2, 1, 4u);
