@@ -25,15 +25,12 @@
 //     組み立ての途中で解除すると、解除前の古い計画が通ってしまうので、_Assert で止める。
 //   ・割り込みを止めるのは commit() の中の数命令だけ。組み立て中は止めない。
 template <typename T, std::size_t N>
-class PrioritySwapBuffer : private SwapBuffer<T, N> {
+class PrioritySwapBuffer : public SwapBuffer<T, N> {
     typedef SwapBuffer<T, N> Base;
 public:
     // 面を N 個並べて渡す。最初は1個目が active
     template <class... P>
     explicit PrioritySwapBuffer(P*... bufs) : Base(bufs...), level_(0) {}
-
-    // ISR が読む面
-    using Base::active;
 
     // 今の active を出した人の番号（reset_level() の後は 0）
     std::size_t level() const { return level_; }
@@ -46,9 +43,11 @@ public:
         level_ = 0;
     }
 
+    // 書くときは必ずこれを使う。基底の SwapBuffer::Writer にこのバッファを渡すと、コンパイルエラーになる
+    // （SwapBuffer& に変えてから渡すと防げないので、しないこと）
     class Writer {
     public:
-        Writer(PrioritySwapBuffer& buf, std::size_t i) : buf_(buf), i_(i), w_(buf, i) {}
+        Writer(PrioritySwapBuffer& buf, std::size_t i) : buf_(buf), i_(i), w_(static_cast<Base&>(buf), i) {}
 
         T* operator->() const { return w_.operator->(); }
 

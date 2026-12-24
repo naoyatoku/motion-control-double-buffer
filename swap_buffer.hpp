@@ -65,6 +65,9 @@ public:
     class Writer {
     public:
         Writer(SwapBuffer& buf, std::size_t i) : buf_(buf), i_(i), p_(buf.acquire(i)) {}
+        // 派生クラス（PrioritySwapBuffer など）を渡したらコンパイルエラー。派生クラスの Writer を使うこと
+        template <class Derived>
+        Writer(Derived&, std::size_t) = delete;
         ~Writer() { if (p_ != nullptr) buf_.unlock(i_); }   // commit していなければ、捨てて手放す
 
         // 占有した面に触る
