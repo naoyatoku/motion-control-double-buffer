@@ -62,6 +62,7 @@
 #define _Assert(cond, ...) assert(cond)
 #endif
 #include "container.hpp"
+#include "pulse_irq.hpp"   // pulse_irq_save() / pulse_irq_restore()
 
 #include <cstddef>
 #include <cstdint>
@@ -77,25 +78,6 @@
 #define PULSE_ATCM_NOINIT __attribute__((section(".atcm_noinit")))
 #else
 #define PULSE_ATCM_NOINIT
-#endif
-
-// ---- 割り込み禁止（ごく短い間だけ使う） ----
-// snapshot() と post_immediate() の中で、数命令の間だけパルス ISR を止める。
-// 実機（arm-none-eabi-gcc）では CPSR の I ビットで IRQ を止めて、元に戻す。
-// パルス ISR を FIQ にしている場合や、FSP の割り込み禁止の仕組みを使う場合は、ここを置き換える。
-// PC のサンプルには割り込みがないので、何もしない。
-#if defined(__GNUC__) && defined(__arm__)
-inline uint32_t pulse_irq_save() {
-    uint32_t cpsr;
-    __asm volatile("mrs %0, cpsr\n\tcpsid i" : "=r"(cpsr) : : "memory");
-    return cpsr;
-}
-inline void pulse_irq_restore(uint32_t cpsr) {
-    __asm volatile("msr cpsr_c, %0" : : "r"(cpsr) : "memory");
-}
-#else
-inline uint32_t pulse_irq_save() { return 0; }
-inline void     pulse_irq_restore(uint32_t) {}
 #endif
 
 // ---- 時間を測る ----
