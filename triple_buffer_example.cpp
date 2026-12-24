@@ -39,7 +39,7 @@ class Axis {
 public:
     Axis() : raw_(), a_(raw_[0]), b_(raw_[1]), c_(raw_[2]), buf_(&a_, &b_, &c_),
              work_(), cur_(nullptr), next_(0), started_(false),
-             seen_(0) {
+             seen_(buf_.active()) {
         state_.pos = 0;
         state_.vel = 0;
     }
@@ -58,12 +58,15 @@ public:
 
     // -- パルス ISR --
     void isr_step() {
-        if (seen_ != buf_.count()) {   // 新しい列。今のジェネレータは途中でも捨てる
-            seen_ = buf_.count();
+        // active() が変わっていたら新しい列。今のジェネレータは途中でも捨てる。
+        // 注意: 同じ書き手が、ISR が1回も動かないうちに2回 commit すると、元の面に戻って気づけない
+        Steps* const now = buf_.active();   // 読むのは active() だけ
+        if (seen_ != now) {
+            seen_ = now;
             next_ = 0;
             cur_  = nullptr;
         }
-        const Steps& steps = *buf_.active();   // 読むのは active() だけ
+        const Steps& steps = *now;
 
         for (int made = 0;;) {
             if (cur_ == nullptr) {
@@ -86,7 +89,7 @@ public:
     }
 
     const AxisState& state() const { return state_; }
-    bool finished() const { return seen_ == buf_.count() && cur_ == nullptr && next_ > buf_.active()->last_index(); }
+    bool finished() const { return seen_ == buf_.active() && cur_ == nullptr && next_ > buf_.active()->last_index(); }
 
 private:
     alignas(8) unsigned char raw_[3][256];
@@ -99,7 +102,7 @@ private:
     int         next_;
     bool        started_;
     AxisState   state_;
-    uint32_t    seen_;   // ISR が最後に見た buf_.count()
+    Steps*      seen_;   // ISR が最後に見た active()
 };
 
 // ---- テスト ----

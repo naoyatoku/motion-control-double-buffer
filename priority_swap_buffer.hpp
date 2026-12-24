@@ -30,13 +30,10 @@ class PrioritySwapBuffer : private SwapBuffer<T, N> {
 public:
     // 面を N 個並べて渡す。最初は1個目が active
     template <class... P>
-    explicit PrioritySwapBuffer(P*... bufs) : Base(bufs...), level_(0), count_(0) {}
+    explicit PrioritySwapBuffer(P*... bufs) : Base(bufs...), level_(0) {}
 
     // ISR が読む面
     using Base::active;
-
-    // commit された回数。ISR は、前に見た値と違えば「新しい列に切り替わった」と分かる
-    uint32_t count() const { return count_; }
 
     // 今の active を出した人の番号（reset_level() の後は 0）
     std::size_t level() const { return level_; }
@@ -62,7 +59,6 @@ public:
             if (ok) {
                 w_.commit();
                 buf_.level_ = i_;
-                buf_.count_ = buf_.count_ + 1;
             }
             pulse_irq_restore(irq);
             return ok;
@@ -76,5 +72,4 @@ public:
 
 private:
     volatile std::size_t level_;
-    volatile uint32_t    count_;
 };
