@@ -108,9 +108,8 @@ protected:
 private:
     void occupy(std::size_t i) {
         _Assert( i >= 1 && i < N , "SwapBuffer : bad writer number %d" , (int)i);
-        const bool was_busy = busy_[i].exchange(true, std::memory_order_acquire);
-        _Assert( !was_busy , "SwapBuffer : buffer %d is already in use" , (int)i);   // 書いている途中に、別の誰かが来た
-        (void)was_busy;
+        _Assert( !busy(i) , "SwapBuffer : buffer %d is already in use" , (int)i);   // 書いている途中に、別の誰かが来た
+        busy_[i].store(true);
     }
     void unlock(std::size_t i) { busy_[i].store(false, std::memory_order_release); }
 
