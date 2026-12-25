@@ -62,7 +62,7 @@
 #define _Assert(cond, ...) assert(cond)
 #endif
 #include "container.hpp"
-#include "pulse_irq.hpp"   // pulse_irq_save() / pulse_irq_restore()
+#include "pulse_irq.hpp"   // get_imask() / set_imask()
 
 #include <cstddef>
 #include <cstdint>
@@ -390,10 +390,11 @@ public:
     // ================= メインループ =================
     // 計画のもとにする状態を読む。返す値は post_immediate() に渡す。
     uint32_t snapshot(AxisState& s) const {
-        const uint32_t key = pulse_irq_save();
+        const unsigned char mask = get_imask();
+        set_imask(IMASK_ALL);
         s = state_;
         const uint32_t t = tick_;
-        pulse_irq_restore(key);
+        set_imask(mask);
         return t;
     }
 
@@ -409,10 +410,11 @@ public:
         oversize_ = false;
         if (seq == nullptr || seq->count == 0) return false;
         if (!all_fit(seq)) return false;
-        const uint32_t key = pulse_irq_save();
+        const unsigned char mask = get_imask();
+        set_imask(IMASK_ALL);
         const bool     ok  = (tick_ == tick);   // snapshot() の後に ISR が入っていない
         if (ok) switch_seq_ = seq;              // 次の ISR の頭で拾われる
-        pulse_irq_restore(key);
+        set_imask(mask);
         return ok;
     }
 
@@ -420,9 +422,10 @@ public:
     // false なら、その列（PulsePlan）を書き換えてよい。切り替えた時点で、古い列から作った
     // ジェネレータは捨てられている。
     bool in_use(const PulseSequence* seq) const {
-        const uint32_t key = pulse_irq_save();
+        const unsigned char mask = get_imask();
+        set_imask(IMASK_ALL);
         const bool     r   = (seq == seq_ || seq == switch_seq_);
-        pulse_irq_restore(key);
+        set_imask(mask);
         return r;
     }
 

@@ -2,12 +2,12 @@
 
 #include "swap_buffer.hpp"
 
-// Generic lock-free double buffer for use between a main-loop and an ISR.
+// Generic double buffer for use between a main-loop and an ISR.
 //
 // The ISR calls active() once at the start of each cycle and uses that
 // pointer for the whole cycle. The main loop builds into spare(), then
-// calls commit(). The pointer change is an acquire/release pair, so no
-// interrupt masking is needed.
+// calls commit(). commit() masks interrupts only while it exchanges the two
+// pointers, so the caller does not need to mask anything.
 //
 // Only the main loop may write. If an ISR also writes, use SwapBuffer<T, 3>.
 //
@@ -54,13 +54,13 @@ public:
     DoubleBuffer(T* buf_a, T* buf_b) noexcept : Base(buf_a, buf_b) {}
 
     // ISR side: call once per cycle, use the returned pointer for the whole
-    // cycle. The acquire load pairs with the release store in commit().
+    // cycle.
     T* active() const noexcept { return Base::active(); }
 
     // Main-loop side: returns the buffer that is not currently active.
     T* spare() const noexcept { return Base::buf(1); }
 
-    // Main-loop side: atomically makes the spare buffer the active one.
+    // Main-loop side: makes the spare buffer the active one.
     // All writes to spare() must be complete before this call.
     void commit() noexcept { Base::do_commit(1); }
 };

@@ -4,7 +4,6 @@
 #include "swap_buffer.hpp"
 
 #include <cstddef>
-#include <cstdint>
 
 // SwapBuffer に優先度を足したもの。書き手の番号がそのまま優先度（大きいほど強い）。
 //   例: 1 = main、2 = 緊急の割り込み
@@ -46,13 +45,14 @@ public:
 protected:
     // Writer::commit() から呼ばれる。今の active を自分より強い人が出していたら断る
     bool do_commit(std::size_t i) override {
-        const uint32_t irq = pulse_irq_save();   // 調べてから交換するまでの間に、強い人を入れない
+        const unsigned char mask = get_imask();
+        set_imask(IMASK_ALL);   // 調べてから交換するまでの間に、強い人を入れない
         const bool ok = i >= level_;
         if (ok) {
             Base::do_commit(i);
             level_ = i;
         }
-        pulse_irq_restore(irq);
+        set_imask(mask);
         return ok;
     }
 

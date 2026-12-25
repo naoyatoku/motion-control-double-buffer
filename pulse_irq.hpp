@@ -1,22 +1,19 @@
 #pragma once
 
-#include <cstdint>
-
 // ---- 割り込み禁止（ごく短い間だけ使う） ----
-// snapshot()、post_immediate()、PrioritySwapBuffer の commit() などで、数命令の間だけ割り込みを止める。
-// 実機（arm-none-eabi-gcc）では CPSR の I ビットで IRQ を止めて、元に戻す。
-// パルス ISR を FIQ にしている場合や、FSP の割り込み禁止の仕組みを使う場合は、ここを置き換える。
-// PC のサンプルには割り込みがないので、何もしない。
-#if defined(__GNUC__) && defined(__arm__)
-inline uint32_t pulse_irq_save() {
-    uint32_t cpsr;
-    __asm volatile("mrs %0, cpsr\n\tcpsid i" : "=r"(cpsr) : : "memory");
-    return cpsr;
+// 使い方:
+//   const unsigned char mask = get_imask();   // 今の状態を覚える
+//   set_imask(IMASK_ALL);                     // 止める
+//   ...
+//   set_imask(mask);                          // 元に戻す（もともと止まっていたら、止まったまま）
+//
+// 下の中身は PC のテスト用で、設定した値を覚えて返すだけ。割り込みは止まらない。
+// 実機では必ず、下の3つの関数を消して、プロジェクトの get_imask() / set_imask() の宣言を include する。
+const unsigned char IMASK_ALL = 15;   // 全部止めるときの値。プロジェクトの set_imask() に合わせること
+
+inline volatile unsigned char& imask_value() {   // 覚えておく場所（0 = 止めていない）
+    static volatile unsigned char value = 0;
+    return value;
 }
-inline void pulse_irq_restore(uint32_t cpsr) {
-    __asm volatile("msr cpsr_c, %0" : : "r"(cpsr) : "memory");
-}
-#else
-inline uint32_t pulse_irq_save() { return 0; }
-inline void     pulse_irq_restore(uint32_t) {}
-#endif
+inline unsigned char get_imask() { return imask_value(); }
+inline void          set_imask(unsigned char mask) { imask_value() = mask; }

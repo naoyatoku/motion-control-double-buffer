@@ -49,10 +49,11 @@ public:
 
     // 緊急を解除する（main 側）。緊急の列が終わるまでは false。解除しただけでは何も動かない
     bool reset_alarm() {
-        const uint32_t irq = pulse_irq_save();
+        const unsigned char mask = get_imask();
+        set_imask(IMASK_ALL);
         const bool ok = finished();
         if (ok) buf_.reset_level();
-        pulse_irq_restore(irq);
+        set_imask(mask);
         return ok;
     }
 
@@ -205,6 +206,23 @@ int main() {
         check(ax.state().vel == 3, "a second alarm restarts the retreat");
         for (int i = 0; i < 20; ++i) ax.isr_step();
         check(ax.finished() && ax.state().vel == 0, "the second retreat finished");
+    }
+
+    // 割り込み禁止は、commit が通っても断られても、呼ぶ前の状態に戻る
+    {
+        const unsigned char before[] = {0, IMASK_ALL};   // 止めていないとき、もともと止めていたとき
+        for (int i = 0; i < 2; ++i) {
+            Axis ax;
+            set_imask(before[i]);
+            check(main_command(ax, -1), "command accepted");
+            check(get_imask() == before[i], "mask restored after a commit");
+            alarm_isr(ax);
+            check(!main_command(ax, -1), "refused during an alarm");
+            check(get_imask() == before[i], "mask restored after a refused commit");
+            check(!ax.reset_alarm(), "no reset before the retreat");
+            check(get_imask() == before[i], "mask restored after reset_alarm()");
+        }
+        set_imask(0);
     }
 
     if (g_fail == 0) std::printf("all passed\n");

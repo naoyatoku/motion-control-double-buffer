@@ -1,5 +1,7 @@
 #pragma once
 
+#include "pulse_irq.hpp"
+
 #include <atomic>
 #include <cassert>
 #include <cstddef>
@@ -37,11 +39,10 @@
 //   ・面には、いつも w-> で触る。面のポインタや参照は取り出せないようにしてある。
 //     commit() の後に w-> で触ると _Assert で止まる。
 //   ・Writer には必ず名前を付ける（名前がないと、その行ですぐ手放してしまう）。
-//   ・組み立ても commit() も、割り込み禁止は要らない。
+//   ・使う側で割り込み禁止にする必要はない（commit() の中で、入れ替えの数命令だけ止めている）。
 //     ただし「緊急中なら commit しない」のように、調べてから commit するなら、その全体を割り込み禁止にする。
 //   ・書き手の割り込みは、active() を読む ISR と同じ優先度にする（読んでいる途中に割り込まない）。
 //   ・commit は最後に呼んだ人が勝つ。優先順位は使う側で決める（triple_buffer_example.cpp）。
-//   ・このオブジェクトは TCM かキャッシュ有効の RAM に置く（exchange が LDREX/STREX を使うため）。
 template <typename T, std::size_t N>
 class SwapBuffer {
     static_assert(N >= 2, "SwapBuffer needs active and at least one writer");
@@ -94,10 +95,15 @@ public:
 
 protected:
     // 0番と i番を交換して、i番の面を active にする。
-    // 0番の出し入れは exchange で1回に行うので、途中で割り込まれても壊れない。
+    // 入れ替えの途中に割り込まれると壊れるので、その間だけ割り込みを止める。
     // 条件を付けたい派生クラスは、これを上書きする（断るなら false）。
     virtual bool do_commit(std::size_t i) {
-        bufs_[i] = bufs_[0].exchange(bufs_[i]);
+        const unsigned char mask = get_imask();
+        set_imask(IMASK_ALL);
+        T* old   = buf(0);
+        bufs_[0] = buf(i);
+        bufs_[i] = old;
+        set_imask(mask);
         return true;
     }
 
