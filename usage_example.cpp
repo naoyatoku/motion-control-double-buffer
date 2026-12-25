@@ -1,5 +1,6 @@
 #include "double_buffer.hpp"
 #include "motor_dispatch.hpp"
+#include <new>
 
 // ---------------------------------------------------------------------------
 // Example 1: dispatch order  (plain Motor* arrays, no placement new needed)

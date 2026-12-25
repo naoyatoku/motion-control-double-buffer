@@ -2,7 +2,6 @@
 
 #include "pulse_irq.hpp"
 
-#include <atomic>
 #include <cassert>
 #include <cstddef>
 
@@ -100,10 +99,9 @@ protected:
     virtual bool do_commit(std::size_t i) {
         const unsigned char mask = get_imask();
         set_imask(IMASK_ALL);
-        T* a = bufs_[0];
-        T* b = bufs_[i];
-        bufs_[0] = b;
-        bufs_[i] = a;
+        T* old   = bufs_[0];
+        bufs_[0] = bufs_[i];
+        bufs_[i] = old;
         set_imask(mask);
         return true;
     }
@@ -119,6 +117,6 @@ private:
     }
     void unlock(std::size_t i) { busy_[i] = false; }
 
-    std::atomic<T*>   bufs_[N];
-    std::atomic<bool> busy_[N];   // 占有中か（0番は使わない）
+    T* volatile   bufs_[N];   // volatile: 割り込みと共有するので、読み書きを省かせない
+    volatile bool busy_[N];   // 占有中か（0番は使わない）
 };
