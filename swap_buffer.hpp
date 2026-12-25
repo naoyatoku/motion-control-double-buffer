@@ -100,9 +100,10 @@ protected:
     virtual bool do_commit(std::size_t i) {
         const unsigned char mask = get_imask();
         set_imask(IMASK_ALL);
-        T* old   = buf(0);
-        bufs_[0] = buf(i);
-        bufs_[i] = old;
+        T* a = bufs_[0];
+        T* b = bufs_[i];
+        bufs_[0] = b;
+        bufs_[i] = a;
         set_imask(mask);
         return true;
     }
