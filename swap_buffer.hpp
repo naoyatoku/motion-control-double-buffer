@@ -53,13 +53,13 @@ public:
         T* const list[N] = {bufs...};
         for (std::size_t i = 0; i < N; ++i) {
             _Assert( list[i] != nullptr , "SwapBuffer : buffer %d is null" , (int)i);
-            bufs_[i].store(list[i], std::memory_order_relaxed);
-            busy_[i].store(false, std::memory_order_relaxed);
+            bufs_[i] = list[i];
+            busy_[i] = false;
         }
     }
 
     // ISR が読む面。1周期に1回だけ呼び、その周期の間は同じポインタを使う。
-    T* active() const { return bufs_[0].load(std::memory_order_acquire); }
+    T* active() const { return bufs_[0]; }
 
     // i番の面を占有して書くためのもの。作ると占有し、commit() するか、なくなるときに手放す。
     // 受け持つのは排他だけ。commit してよいかは、バッファ側の do_commit() が決める。
@@ -97,21 +97,20 @@ protected:
     // 0番の出し入れは exchange で1回に行うので、途中で割り込まれても壊れない。
     // 条件を付けたい派生クラスは、これを上書きする（断るなら false）。
     virtual bool do_commit(std::size_t i) {
-        T* old = bufs_[0].exchange(buf(i), std::memory_order_acq_rel);
-        bufs_[i].store(old, std::memory_order_relaxed);
+        bufs_[i] = bufs_[0].exchange(bufs_[i]);
         return true;
     }
 
-    bool busy(std::size_t i) const { return busy_[i].load(std::memory_order_relaxed); }   // 占有中か
-    T* buf(std::size_t i) const { return bufs_[i].load(std::memory_order_relaxed); }     // i番の面
+    bool busy(std::size_t i) const { return busy_[i]; }   // 占有中か
+    T* buf(std::size_t i) const { return bufs_[i]; }     // i番の面
 
 private:
     void occupy(std::size_t i) {
         _Assert( i >= 1 && i < N , "SwapBuffer : bad writer number %d" , (int)i);
         _Assert( !busy(i) , "SwapBuffer : buffer %d is already in use" , (int)i);   // 書いている途中に、別の誰かが来た
-        busy_[i].store(true);
+        busy_[i] = true;
     }
-    void unlock(std::size_t i) { busy_[i].store(false, std::memory_order_release); }
+    void unlock(std::size_t i) { busy_[i] = false; }
 
     std::atomic<T*>   bufs_[N];
     std::atomic<bool> busy_[N];   // 占有中か（0番は使わない）
