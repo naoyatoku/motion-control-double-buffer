@@ -58,9 +58,9 @@ public:
     T* active() const noexcept { return Base::active(); }
 
     // Main-loop side: returns the buffer that is not currently active.
-    T* spare() const noexcept { return Base::face(1); }
+    T* spare() const noexcept { return Base::buf(1); }
 
     // Main-loop side: atomically makes the spare buffer the active one.
     // All writes to spare() must be complete before this call.
-    void commit() noexcept { Base::swap(1); }
+    void commit() noexcept { Base::do_commit(1); }
 };

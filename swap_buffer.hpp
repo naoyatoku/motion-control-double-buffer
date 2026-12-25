@@ -65,22 +65,22 @@ public:
     // 受け持つのは排他だけ。commit してよいかは、バッファ側の do_commit() が決める。
     class Writer {
     public:
-        Writer(SwapBuffer& buf, std::size_t i) : buf_(buf), i_(i), p_(buf.acquire(i)) {}
-        ~Writer() { if (p_ != nullptr) buf_.unlock(i_); }   // commit していなければ、捨てて手放す
+        Writer(SwapBuffer& buf, std::size_t i) : buf_(buf), i_(i) { buf_.occupy(i_); }
+        ~Writer() { if (i_ != 0) buf_.unlock(i_); }   // commit していなければ、捨てて手放す
 
         // 占有した面に触る
         T* operator->() const {
-            _Assert( p_ != nullptr , "SwapBuffer : Writer(%d) used after commit" , (int)i_);
-            return p_;
+            _Assert( i_ != 0 , "SwapBuffer : Writer used after commit");
+            return buf_.buf(i_);
         }
 
         // 占有した面を active にして、手放す。この後 Writer は空になる。
         // バッファに断られたら false（active は変わらない。面は Writer がなくなるときに手放す）。
         bool commit() {
-            _Assert( p_ != nullptr , "SwapBuffer : Writer(%d) committed twice" , (int)i_);
+            _Assert( i_ != 0 , "SwapBuffer : Writer committed twice");
             if (!buf_.do_commit(i_)) return false;
-            p_ = nullptr;
             buf_.unlock(i_);
+            i_ = 0;
             return true;
         }
 
@@ -89,33 +89,28 @@ public:
         Writer& operator=(const Writer&) = delete;
 
         SwapBuffer& buf_;
-        std::size_t i_;
-        T*          p_;   // 占有している面。手放したら nullptr
+        std::size_t i_;   // 占有している面の番号。手放したら 0（0番は active なので、書き手の番号にはならない）
     };
 
 protected:
-    // i番の面を active にする。条件を付けたい派生クラスは、これを上書きする（断るなら false）。
+    // 0番と i番を交換して、i番の面を active にする。
+    // 0番の出し入れは exchange で1回に行うので、途中で割り込まれても壊れない。
+    // 条件を付けたい派生クラスは、これを上書きする（断るなら false）。
     virtual bool do_commit(std::size_t i) {
-        swap(i);
+        T* old = bufs_[0].exchange(buf(i), std::memory_order_acq_rel);
+        bufs_[i].store(old, std::memory_order_relaxed);
         return true;
     }
 
     bool busy(std::size_t i) const { return busy_[i].load(std::memory_order_relaxed); }   // 占有中か
-    T* face(std::size_t i) const { return bufs_[i].load(std::memory_order_relaxed); }
-
-    // 0番と i番を交換する。0番の出し入れは exchange で1回に行うので、途中で割り込まれても壊れない。
-    void swap(std::size_t i) {
-        T* old = bufs_[0].exchange(face(i), std::memory_order_acq_rel);
-        bufs_[i].store(old, std::memory_order_relaxed);
-    }
+    T* buf(std::size_t i) const { return bufs_[i].load(std::memory_order_relaxed); }     // i番の面
 
 private:
-    T* acquire(std::size_t i) {
+    void occupy(std::size_t i) {
         _Assert( i >= 1 && i < N , "SwapBuffer : bad writer number %d" , (int)i);
         const bool was_busy = busy_[i].exchange(true, std::memory_order_acquire);
         _Assert( !was_busy , "SwapBuffer : buffer %d is already in use" , (int)i);   // 書いている途中に、別の誰かが来た
         (void)was_busy;
-        return face(i);
     }
     void unlock(std::size_t i) { busy_[i].store(false, std::memory_order_release); }
 

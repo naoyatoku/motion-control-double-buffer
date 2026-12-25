@@ -49,7 +49,7 @@ protected:
         const uint32_t irq = pulse_irq_save();   // 調べてから交換するまでの間に、強い人を入れない
         const bool ok = i >= level_;
         if (ok) {
-            Base::swap(i);
+            Base::do_commit(i);
             level_ = i;
         }
         pulse_irq_restore(irq);
