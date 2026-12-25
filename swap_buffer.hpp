@@ -25,9 +25,9 @@
 //
 //   N = 2 : ダブル（書き手1人）    N = 3 : トリプル（書き手2人）
 //
-// 使い方: 書くときは Writer を作る。
+// 使い方: 書くときは writer() で Writer を作る。
 //   {
-//       SwapBuffer<Steps, 3>::Writer w(buf, 1);   // 1番の面を占有。誰かが占有中なら _Assert で止まる
+//       auto w = buf.writer(1);                   // 1番の面を占有。誰かが占有中なら _Assert で止まる
 //       w->clear();                               // 前の中身が残っているので、まず消す
 //       w->emplace_back<...>(...);
 //       if (やめる) return;                       // commit しなければ、自動で手放すだけ。何も変わらない
@@ -37,7 +37,7 @@
 // 決まり:
 //   ・面には、いつも w-> で触る。面のポインタや参照は取り出せないようにしてある。
 //     commit() の後に w-> で触ると _Assert で止まる。
-//   ・Writer には必ず名前を付ける（名前がないと、その行ですぐ手放してしまう）。
+//   ・Writer は auto w = で受けて使う（buf.writer(1)->... と直接つなげるとコンパイルエラーになる）。
 //   ・使う側で割り込み禁止にする必要はない（commit() の中で、入れ替えの数命令だけ止めている）。
 //     ただし「緊急中なら commit しない」のように、調べてから commit するなら、その全体を割り込み禁止にする。
 //   ・書き手の割り込みは、active() を読む ISR と同じ優先度にする（読んでいる途中に割り込まない）。
@@ -66,10 +66,12 @@ public:
     class Writer {
     public:
         Writer(SwapBuffer& buf, std::size_t i) : buf_(buf), i_(i) { buf_.occupy(i_); }
+        Writer(Writer&& o) : buf_(o.buf_), i_(o.i_) { o.i_ = 0; }   // 占有を引き継ぐ（writer() から返すため）
         ~Writer() { if (i_ != 0) buf_.unlock(i_); }   // commit していなければ、捨てて手放す
 
         // 占有した面に触る
-        T* operator->() const {
+        T* operator->() && = delete;   // buf.writer(1)->... と直接つなげるのは禁止（その行ですぐ手放してしまう）
+        T* operator->() const & {
             _Assert( i_ != 0 , "SwapBuffer : Writer used after commit");
             return buf_.buf(i_);
         }
@@ -91,6 +93,9 @@ public:
         SwapBuffer& buf_;
         std::size_t i_;   // 占有している面の番号。手放したら 0（0番は active なので、書き手の番号にはならない）
     };
+
+    // i番の面に書く Writer を作る。例: auto w = buf.writer(1);
+    Writer writer(std::size_t i) { return Writer(*this, i); }
 
 protected:
     // 0番と i番を交換して、i番の面を active にする。

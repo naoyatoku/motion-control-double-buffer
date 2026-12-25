@@ -44,7 +44,7 @@ public:
         state_.vel = 0;
     }
 
-    // 列を書くバッファ。StepsBuffer::Writer w(ax.steps(), MAIN); のように使う
+    // 列を書くバッファ。auto w = ax.steps().writer(MAIN); のように使う
     StepsBuffer& steps() { return buf_; }
 
     // 緊急を解除する（main 側）。緊急の列が終わるまでは false。解除しただけでは何も動かない
@@ -114,7 +114,7 @@ static void check(bool ok, const char* what) {
 
 // 緊急の割り込み：0 まで減速し、-2 で退避して止まる。普通のジェネレータだけで組む
 static void alarm_isr(Axis& ax) {
-    StepsBuffer::Writer w(ax.steps(), ALARM);
+    auto w = ax.steps().writer(ALARM);
     w->clear();
     w->emplace_back<RampStep>(0, 1, 5u);
     w->emplace_back<RampStep>(-2, 1, 4u);
@@ -124,7 +124,7 @@ static void alarm_isr(Axis& ax) {
 
 // main：速度5で8区間走る列を組み立てる。irq_at 個目を作る前に緊急の割り込みを入れる（-1 なら入れない）
 static bool main_command(Axis& ax, int irq_at) {
-    StepsBuffer::Writer w(ax.steps(), MAIN);
+    auto w = ax.steps().writer(MAIN);
     w->clear();
     for (int i = 0; i <= 8; ++i) {
         if (i == irq_at) { alarm_isr(ax); ax.isr_step(); }
@@ -162,7 +162,7 @@ int main() {
         check(ax.state().pos == pos, "reset alone moves nothing");
 
         {   // 計画中に緊急が入り、退避が終わっていても、解除するまでは断られる
-            StepsBuffer::Writer w(ax.steps(), MAIN);
+            auto w = ax.steps().writer(MAIN);
             w->clear();
             w->emplace_back<RampStep>(5, 1, 10u);
             alarm_isr(ax);
@@ -173,7 +173,7 @@ int main() {
         }
         check(ax.reset_alarm(), "second alarm reset");
         {   // commit() せずにやめたら、何も動かない
-            StepsBuffer::Writer w(ax.steps(), MAIN);
+            auto w = ax.steps().writer(MAIN);
             w->clear();
             w->emplace_back<RampStep>(5, 1, 10u);
         }

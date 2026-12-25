@@ -13,7 +13,7 @@
 // ここでは、今の active を自分より強い人が出していたら commit を断る。
 //
 // 使い方:
-//   PrioritySwapBuffer<Steps, 3>::Writer w(buf, 1);
+//   auto w = buf.writer(1);
 //   w->clear();
 //   w->emplace_back<...>(...);
 //   if (!w.commit()) { ... }    // 断られた。列は自動で捨てられる。自動でやり直さないこと
